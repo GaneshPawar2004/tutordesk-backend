@@ -123,4 +123,11 @@ router.patch('/institutes/:id', validate(accessSchema), async (req, res) => {
   res.json({ institute: instituteToPublic(row) });
 });
 
+/** What fingerprint machines sent to /iclock (newest first). */
+router.get('/device-log', async (req, res) => {
+  const limit = Math.min(Number(req.query.limit) || 50, 500);
+  const rows = await db.query('select * from device_log order by id desc limit $1', [limit]);
+  res.json({ log: rows });
+});
+
 module.exports = router;

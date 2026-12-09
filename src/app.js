@@ -29,6 +29,9 @@ function createApp() {
     res.json({ ok: true, database: 'connected' });
   });
 
+  // Fingerprint machines (eSSL/ZKTeco "Cloud Server" / ADMS mode).
+  app.use('/iclock', require('./routes/iclock'));
+
   app.use('/', require('./routes/pages'));
 
   const api = express.Router();

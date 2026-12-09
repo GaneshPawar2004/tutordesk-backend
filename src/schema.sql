@@ -278,3 +278,15 @@ alter table fee_payments add column if not exists receipt_no integer;
 
 -- ---- "Others" attendance with a reason --------------------------------------------
 alter table attendance_records add column if not exists note text not null default '';
+
+-- ---- Fingerprint machines: raw requests (test stage) -----------------------------
+create table if not exists device_log (
+  id bigserial primary key,
+  at timestamptz not null default now(),
+  sn text not null default '',
+  method text not null,
+  path text not null,
+  query text not null default '',
+  body text not null default '',
+  ip text not null default ''
+);

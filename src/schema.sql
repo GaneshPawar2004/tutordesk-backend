@@ -290,3 +290,6 @@ create table if not exists device_log (
   body text not null default '',
   ip text not null default ''
 );
+-- Fingerprint templates are biometric data: scrub any that reached the log.
+update device_log set body = regexp_replace(body, 'TMP=[^\t\r\n]*', 'TMP=[removed]', 'g')
+where body ~ 'TMP=[^\[]';

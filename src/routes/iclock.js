@@ -4,8 +4,9 @@ const db = require('../db');
 
 /**
  * Fingerprint machines (eSSL / ZKTeco) in "Cloud Server → ADMS" mode talk to
- * /iclock/*. TEST STAGE: every request is only written to device_log (no
- * attendance is changed) so we can see what the machine sends.
+ * /iclock/* (some firmware adds ".aspx"). TEST STAGE: every request is only
+ * written to device_log (no attendance is changed) so we can see what the
+ * machine sends.
  *
  * Protocol (ZKTeco PUSH / ADMS):
  *  GET  /iclock/cdata?SN=…&options=all  handshake → server sends its options
@@ -21,9 +22,13 @@ router.use(express.text({ type: () => true, limit: '2mb' }));
 const MAX_BODY = 20000; // keep the log small
 const MAX_ROWS = 2000;
 
+// Fingerprint/face templates are biometric data: never stored, only noted.
+const TEMPLATE = /\bTMP=[^\t\r\n]*/g;
+
 async function logRequest(req) {
   const sn = String(req.query.SN || req.query.sn || '').slice(0, 64);
-  const body = typeof req.body === 'string' ? req.body : '';
+  const raw = typeof req.body === 'string' ? req.body : '';
+  const body = raw.replace(TEMPLATE, 'TMP=[removed]');
   try {
     await db.query(
       `insert into device_log (sn, method, path, query, body, ip)
@@ -39,15 +44,17 @@ async function logRequest(req) {
   } catch (e) {
     console.error('device_log insert failed', e.message);
   }
-  console.log(`[iclock] ${req.method} ${req.path} SN=${sn} lines=${body ? body.split('\n').filter(Boolean).length : 0}`);
+  const lines = body ? body.split('\n').filter(Boolean).length : 0;
+  console.log(`[iclock] ${req.method} ${req.path} SN=${sn} lines=${lines}`);
   return { sn, body };
 }
 
 const text = (res, s) => res.type('text/plain').send(s);
 
-router.get('/cdata', async (req, res) => {
+router.get(['/cdata', '/cdata.aspx'], async (req, res) => {
   const { sn } = await logRequest(req);
-  // Handshake: the machine's settings for talking to us.
+  // Handshake: the machine's settings for talking to us. Only punches
+  // (AttLog) — no user/fingerprint uploads (OpLog).
   text(
     res,
     [
@@ -67,18 +74,18 @@ router.get('/cdata', async (req, res) => {
   );
 });
 
-router.post('/cdata', async (req, res) => {
+router.post(['/cdata', '/cdata.aspx'], async (req, res) => {
   const { body } = await logRequest(req);
   const lines = body.split('\n').filter((l) => l.trim()).length;
   text(res, `OK: ${lines}`);
 });
 
-router.get('/getrequest', async (req, res) => {
+router.get(['/getrequest', '/getrequest.aspx'], async (req, res) => {
   await logRequest(req);
   text(res, 'OK');
 });
 
-router.post('/devicecmd', async (req, res) => {
+router.post(['/devicecmd', '/devicecmd.aspx'], async (req, res) => {
   await logRequest(req);
   text(res, 'OK');
 });

@@ -25,6 +25,17 @@ describe('fingerprint machine (ADMS) test endpoint', () => {
     assert.equal(res.text, 'OK: 2');
   });
 
+  it('never stores fingerprint templates', async () => {
+    await api()
+      .post(`/iclock/cdata.aspx?SN=${SN}&table=OPERLOG&OpStamp=9999`)
+      .set('Content-Type', 'text/plain')
+      .send('FP PIN=917\tFID=6\tSize=1156\tValid=1\tTMP=SiFTUzIxAAADYmAE\n')
+      .expect(200);
+    const res = await api().get('/api/v1/admin/device-log?limit=1').set(ADMIN).expect(200);
+    assert.equal(res.body.log[0].body, 'FP PIN=917\tFID=6\tSize=1156\tValid=1\tTMP=[removed]\n');
+    assert.equal(res.body.log[0].path, '/cdata.aspx');
+  });
+
   it('has no commands for the machine', async () => {
     const res = await api().get(`/iclock/getrequest?SN=${SN}`).expect(200);
     assert.equal(res.text, 'OK');
@@ -33,9 +44,10 @@ describe('fingerprint machine (ADMS) test endpoint', () => {
   it('shows the log to the admin only', async () => {
     await api().get('/api/v1/admin/device-log').expect(401);
     const res = await api().get('/api/v1/admin/device-log').set(ADMIN).expect(200);
-    assert.equal(res.body.log.length, 3);
+    assert.equal(res.body.log.length, 4);
     assert.equal(res.body.log[0].path, '/getrequest');
-    assert.equal(res.body.log[1].sn, SN);
-    assert.match(res.body.log[1].body, /^45\t2026-12-09 09:58:12/);
+    const punches = res.body.log.find((r) => r.query.includes('ATTLOG'));
+    assert.equal(punches.sn, SN);
+    assert.match(punches.body, /^45\t2026-12-09 09:58:12/);
   });
 });

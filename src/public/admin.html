@@ -6,66 +6,100 @@
 <meta name="robots" content="noindex">
 <title>Kaksha Admin</title>
 <style>
-  :root { --blue:#1a73e8; --red:#d93025; --yellow:#f9ab00; --green:#1e8e3e; --muted:#5f6368; --line:#e3e6ea; }
+  :root { color-scheme: light; --ink:#172b4d; --muted:#66758a; --blue:#1e4f91; --blue-soft:#eaf1fa; --line:#e2e8f0; --surface:#fff; --canvas:#f4f7fb; --red:#b42318; --red-soft:#fff0ef; --green:#137547; --green-soft:#e9f7ef; --amber:#9a5b00; --amber-soft:#fff5df; }
   * { box-sizing: border-box; }
-  body { font: 15px/1.45 "Segoe UI", system-ui, sans-serif; margin: 0; color: #202124; background: #f6f8fb; }
-  header { background: #fff; border-bottom: 1px solid var(--line); padding: 14px 20px; display: flex; align-items: center; gap: 14px; }
-  header h1 { font-size: 19px; margin: 0; flex: 1; }
-  main { max-width: 1100px; margin: 20px auto; padding: 0 16px; }
-  .card { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 18px; }
-  input, select { font: inherit; padding: 8px 10px; border: 1px solid #c9ced6; border-radius: 8px; }
-  button { font: inherit; font-weight: 600; border: 0; border-radius: 8px; padding: 7px 12px; cursor: pointer; color: #fff; background: var(--blue); }
-  button.green { background: var(--green); } button.red { background: var(--red); }
-  button.ghost { background: #eef1f5; color: #202124; }
-  button:disabled { opacity: .5; cursor: default; }
-  #login { max-width: 380px; margin: 80px auto; }
-  #login input { width: 100%; margin: 10px 0 14px; }
-  .toolbar { display: flex; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
-  .toolbar input { flex: 1; min-width: 220px; }
-  .counts { color: var(--muted); font-size: 13px; margin-bottom: 10px; }
-  table { width: 100%; border-collapse: collapse; }
-  th, td { text-align: left; padding: 10px 8px; border-top: 1px solid var(--line); vertical-align: top; }
-  th { font-size: 12px; text-transform: uppercase; color: var(--muted); border-top: 0; }
-  .muted { color: var(--muted); font-size: 13px; }
-  .badge { display: inline-block; border-radius: 20px; padding: 2px 10px; font-size: 12px; font-weight: 700; }
-  .b-trial { background: #fef7e0; color: #b06000; } .b-active { background: #e6f4ea; color: var(--green); }
-  .b-blocked, .b-ended { background: #fce8e6; color: var(--red); }
-  .actions { display: flex; flex-direction: column; gap: 6px; min-width: 210px; }
-  .actions .row { display: flex; gap: 6px; }
-  .actions select { flex: 1; padding: 6px; }
-  #msg { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: #202124; color: #fff;
-         padding: 10px 16px; border-radius: 8px; display: none; }
-  .hidden { display: none; }
+  body { margin:0; background:var(--canvas); color:var(--ink); font:15px/1.5 "Segoe UI",system-ui,sans-serif; }
+  header { display:flex; align-items:center; gap:16px; min-height:68px; padding:12px max(20px,calc((100vw - 1240px)/2)); background:var(--surface); border-bottom:1px solid var(--line); }
+  .brand { display:flex; align-items:center; gap:11px; flex:1; }
+  .brand-mark { display:grid; place-items:center; width:38px; height:38px; border-radius:12px; color:#fff; background:var(--blue); font-weight:800; }
+  header h1 { margin:0; font-size:18px; letter-spacing:-.02em; }
+  header .subtitle { color:var(--muted); font-size:12px; }
+  main { max-width:1240px; margin:30px auto; padding:0 20px; }
+  .card { background:var(--surface); border:1px solid var(--line); border-radius:16px; box-shadow:0 4px 18px #18365a0a; }
+  #login { max-width:410px; margin:90px auto; padding:28px; }
+  #login h2 { margin:0 0 5px; font-size:22px; }
+  #login input { width:100%; margin:18px 0 12px; }
+  .muted { color:var(--muted); font-size:13px; }
+  input { width:100%; min-width:0; padding:11px 13px; color:var(--ink); background:#fff; border:1px solid #cbd5e1; border-radius:9px; font:inherit; }
+  input:focus,select:focus,button:focus-visible { outline:3px solid #8bb5eb80; outline-offset:1px; }
+  button { border:0; border-radius:9px; padding:9px 13px; cursor:pointer; color:white; background:var(--blue); font-family:inherit; font-size:14px; line-height:1.25; font-weight:600; }
+  button:hover:not(:disabled) { filter:brightness(.94); }
+  button:disabled { opacity:.55; cursor:wait; }
+  button.ghost { color:var(--ink); background:#eef2f7; }
+  button.green { color:var(--green); background:var(--green-soft); }
+  button.red { color:var(--red); background:var(--red-soft); }
+  #signin { width:100%; padding:12px; }
+  .hidden { display:none !important; }
+  .page-heading { display:flex; align-items:flex-end; justify-content:space-between; gap:16px; margin-bottom:18px; }
+  .page-heading h2 { margin:0 0 3px; font-size:25px; letter-spacing:-.03em; }
+  .tabs { display:flex; gap:5px; padding:5px; margin-bottom:16px; width:max-content; max-width:100%; background:#e9eef5; border-radius:11px; }
+  .tab { color:var(--muted); background:transparent; }
+  .tab[aria-selected="true"] { color:var(--blue); background:white; box-shadow:0 1px 4px #1227441a; }
+  .content-card { padding:18px; }
+  .toolbar { display:flex; align-items:center; gap:10px; margin-bottom:12px; }
+  .toolbar input { max-width:520px; flex:1; }
+  .counts { color:var(--muted); font-size:13px; margin:0 0 12px; }
+  .table-wrap { overflow:auto; border:1px solid var(--line); border-radius:11px; }
+  table { width:100%; min-width:780px; border-collapse:collapse; }
+  th,td { padding:13px 14px; text-align:left; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); background:#f8fafc; font-size:11px; font-weight:700; letter-spacing:.07em; text-transform:uppercase; white-space:nowrap; }
+  tbody tr:last-child td { border-bottom:0; }
+  tbody tr:hover { background:#fbfdff; }
+  td strong { font-weight:700; }
+  .badge { display:inline-flex; align-items:center; gap:6px; padding:4px 9px; border-radius:99px; font-size:12px; font-weight:700; white-space:nowrap; }
+  .b-trial { color:var(--amber); background:var(--amber-soft); }
+  .b-active { color:var(--green); background:var(--green-soft); }
+  .b-blocked,.b-ended,.b-disabled { color:var(--red); background:var(--red-soft); }
+  .b-owner { color:#5537a5; background:#f1edff; }
+  .b-staff { color:#31577a; background:#edf5fc; }
+  .cell-stack { display:grid; gap:3px; }
+  .action-stack { display:grid; gap:7px; min-width:190px; }
+  .action-row { display:flex; gap:6px; }
+  select { flex:1; min-width:100px; padding:8px; border:1px solid #cbd5e1; border-radius:8px; color:var(--ink); background:white; font:inherit; }
+  .empty { padding:30px; color:var(--muted); text-align:center; }
+  #msg { position:fixed; z-index:2; bottom:22px; left:50%; max-width:calc(100vw - 32px); transform:translateX(-50%); padding:11px 16px; border-radius:10px; color:white; background:#172b4d; box-shadow:0 8px 25px #10243c30; }
+  @media(max-width:640px) { header { padding:10px 15px; } main { margin:20px auto; padding:0 12px; } .content-card { padding:12px; } .page-heading h2 { font-size:21px; } .toolbar { align-items:stretch; } .toolbar input { max-width:none; } }
 </style>
 </head>
 <body>
 <header>
-  <h1>Kaksha Admin</h1>
-  <button id="logout" class="ghost hidden">Sign out</button>
+  <div class="brand"><span class="brand-mark">K</span><div><h1>Kaksha Admin</h1><div class="subtitle">Accounts and subscription management</div></div></div>
+  <button id="logout" class="ghost hidden" type="button">Sign out</button>
 </header>
 
 <div id="login" class="card">
-  <h2 style="margin:0 0 4px">Sign in</h2>
-  <div class="muted">Enter the admin key (ADMIN_API_KEY on the server).</div>
+  <h2>Admin sign in</h2>
+  <div class="muted">Use the private admin key configured on the server.</div>
   <input id="key" type="password" placeholder="Admin key" autocomplete="current-password">
-  <button id="signin" style="width:100%">Sign in</button>
+  <button id="signin" type="button">Sign in</button>
 </div>
 
 <main id="panel" class="hidden">
-  <div class="card">
+  <div class="page-heading"><div><h2>Management</h2><div class="muted">Review accounts and control access to Kaksha.</div></div></div>
+  <nav class="tabs" aria-label="Admin sections">
+    <button class="tab" type="button" data-view="institutes" aria-selected="true">Institutions &amp; plans</button>
+    <button class="tab" type="button" data-view="users" aria-selected="false">Users</button>
+  </nav>
+  <section class="card content-card">
     <div class="toolbar">
-      <input id="q" placeholder="Search by tuition, owner name, email or mobile">
-      <button id="refresh" class="ghost">Refresh</button>
+      <input id="q" type="search" placeholder="Search institution, owner, email or mobile">
+      <button id="refresh" class="ghost" type="button">Refresh</button>
     </div>
-    <div id="counts" class="counts"></div>
-    <table>
-      <thead><tr><th>Tuition</th><th>Owner</th><th>Usage</th><th>Access</th><th>Actions</th></tr></thead>
-      <tbody id="rows"></tbody>
-    </table>
-  </div>
+    <div id="counts" class="counts" aria-live="polite"></div>
+    <div class="table-wrap">
+      <table id="institutes-table">
+        <thead><tr><th>Institution</th><th>Owner</th><th>Usage</th><th>Subscription</th><th>Manage plan</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <table id="users-table" class="hidden">
+        <thead><tr><th>User</th><th>Institution</th><th>Role &amp; login</th><th>Subscription</th><th>Account control</th></tr></thead>
+        <tbody id="user-rows"></tbody>
+      </table>
+    </div>
+  </section>
 </main>
 
-<div id="msg"></div>
+<div id="msg" class="hidden" role="status" aria-live="polite"></div>
 <script src="/admin.js"></script>
 </body>
 </html>

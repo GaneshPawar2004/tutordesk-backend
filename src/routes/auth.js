@@ -171,7 +171,7 @@ router.post('/login', validate(loginSchema), async (req, res) => {
   if (!user.email_verified) {
     throw forbidden('Please verify your email to continue', 'EMAIL_NOT_VERIFIED');
   }
-  if (user.role === 'staff' && !user.active) {
+  if (!user.active) {
     throw forbidden('Your login has been blocked by the admin', 'ACCOUNT_BLOCKED');
   }
   res.json(await sessionResponse(user));

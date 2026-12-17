@@ -17,7 +17,7 @@ async function requireAuth(req, _res, next) {
     [payload.sub],
   );
   if (!user || user.token_version !== payload.v) return next(unauthorized());
-  if (user.role === 'staff' && !user.active) {
+  if (!user.active) {
     return next(forbidden('Your login has been blocked by the admin', 'ACCOUNT_BLOCKED'));
   }
   req.user = user;

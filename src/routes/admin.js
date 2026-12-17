@@ -76,6 +76,56 @@ router.get('/institutes', validate(s.z.object({ q: s.z.string().trim().max(100).
   res.json({ institutes: rows.map(instituteToPublic) });
 });
 
+/** All owner and staff logins, with the subscription state of their institute. */
+router.get('/users', validate(s.z.object({ q: s.z.string().trim().max(100).optional() }), 'query'), async (req, res) => {
+  const q = req.validQuery.q ? `%${req.validQuery.q.toLowerCase()}%` : null;
+  const rows = await db.query(
+    `select u.id, u.institute_id, u.role, u.name, u.email, u.mobile, u.active,
+       u.email_verified, u.created_at,
+       i.name as institute_name, i.access_status, i.access_until, i.trial_ends_at
+     from users u join institutes i on i.id = u.institute_id
+     where $1::text is null or lower(u.name) like $1 or lower(u.email) like $1
+       or u.mobile like $1 or lower(i.name) like $1
+     order by u.created_at desc`,
+    [q],
+  );
+  res.json({
+    users: rows.map((row) => ({
+      id: row.id,
+      instituteId: row.institute_id,
+      instituteName: row.institute_name,
+      name: row.name,
+      email: row.email,
+      mobile: row.mobile || '',
+      role: row.role,
+      active: row.active,
+      emailVerified: row.email_verified,
+      createdAt: row.created_at,
+      subscription: {
+        status: row.access_status,
+        accessUntil: row.access_until,
+        trialEndsAt: row.trial_ends_at,
+        ...accessOf(row),
+      },
+    })),
+  });
+});
+
+const userStatusSchema = s.z.object({ active: s.z.boolean() });
+router.patch('/users/:id', validate(userStatusSchema), async (req, res) => {
+  if (!isId(req.params.id)) throw notFound('User');
+  const updated = await db.one(
+    `update users set active = $2, token_version = token_version + 1
+     where id = $1 and active is distinct from $2
+     returning id, active`,
+    [req.params.id, req.body.active],
+  );
+  if (updated) return res.json({ user: updated });
+  const existing = await db.one('select id, active from users where id = $1', [req.params.id]);
+  if (!existing) throw notFound('User');
+  res.json({ user: existing });
+});
+
 const accessSchema = s.z
   .object({
     // allow: active for `days` (added to a running plan) or until accessUntil

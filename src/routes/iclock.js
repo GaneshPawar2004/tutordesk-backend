@@ -1,19 +1,22 @@
 const express = require('express');
 
 const db = require('../db');
+const fp = require('../utils/fingerprint');
 
 /**
  * Fingerprint machines (eSSL / ZKTeco) in "Cloud Server → ADMS" mode talk to
- * /iclock/* (some firmware adds ".aspx"). TEST STAGE: every request is only
- * written to device_log (no attendance is changed) so we can see what the
- * machine sends.
+ * /iclock/* (some firmware adds ".aspx"). Every request is noted in
+ * device_log (newest MAX_ROWS) to help with setup. Punches of a machine the
+ * owner linked in the app (devices table) mark attendance; unlinked machines
+ * are only logged.
  *
  * Protocol (ZKTeco PUSH / ADMS):
  *  GET  /iclock/cdata?SN=…&options=all  handshake → server sends its options
  *  POST /iclock/cdata?SN=…&table=ATTLOG punches, one per line:
  *       PIN \t YYYY-MM-DD HH:MM:SS \t status \t verify …  → "OK: <count>"
- *  GET  /iclock/getrequest?SN=…         asks for commands → "OK" (none)
- *  POST /iclock/devicecmd?SN=…          command results    → "OK"
+ *  POST /iclock/cdata?SN=…&table=OPERLOG user changes ("USER PIN=…"), fingerprints
+ *  GET  /iclock/getrequest?SN=…&INFO=…  asks for commands → "C:<id>:<command>" lines or "OK"
+ *  POST /iclock/devicecmd?SN=…          command results: "ID=<id>&Return=<code>&CMD=…" lines
  */
 const router = express.Router();
 
@@ -21,6 +24,8 @@ router.use(express.text({ type: () => true, limit: '2mb' }));
 
 const MAX_BODY = 20000; // keep the log small
 const MAX_ROWS = 2000;
+const COMMANDS_PER_POLL = 20;
+const RESEND_MINUTES = 5; // a command sent without a result is sent again after this
 
 // Fingerprint/face templates are biometric data: never stored, only noted.
 const TEMPLATE = /\bTMP=[^\t\r\n]*/g;
@@ -49,12 +54,38 @@ async function logRequest(req) {
   return { sn, body };
 }
 
+/** The linked machine (devices row) with serial [sn], noting that it is online; null if not linked. */
+async function seen(sn, info) {
+  if (!sn) return null;
+  // INFO = "firmware,users,fingerprints,records,ip,…"
+  const parts = typeof info === 'string' ? info.split(',') : [];
+  const num = (v) => (/^\d+$/.test(v || '') ? Number(v) : null);
+  return db.one(
+    `update devices set last_seen_at = now(),
+       users_count = coalesce($2, users_count), fingers_count = coalesce($3, fingers_count)
+     where sn = $1 returning *`,
+    [sn.toUpperCase(), num(parts[1]), num(parts[2])],
+  );
+}
+
+/** A queued command as this machine's firmware expects it. */
+function render(cmd, style) {
+  if (cmd.kind === 'query_users') return 'DATA QUERY USERINFO';
+  // Names: no tabs/newlines; the machine shows at most ~24 characters.
+  const name = cmd.name.replace(/[\t\r\n]/g, ' ').slice(0, 24);
+  return style === 'v3'
+    ? `DATA UPDATE USERINFO PIN=${cmd.pin}\tName=${name}\tPri=0\tPasswd=\tCard=\tGrp=1\tTZ=0000000100000000\tVerify=0`
+    : `DATA USER PIN=${cmd.pin}\tName=${name}\tPri=0\tPasswd=\tCard=\tGrp=1\tTZ=`;
+}
+
 const text = (res, s) => res.type('text/plain').send(s);
 
 router.get(['/cdata', '/cdata.aspx'], async (req, res) => {
   const { sn } = await logRequest(req);
-  // Handshake: the machine's settings for talking to us. Only punches
-  // (AttLog) — no user/fingerprint uploads (OpLog).
+  await seen(sn);
+  // Handshake: the machine's settings for talking to us. Punches (AttLog) and
+  // new/changed users (EnrollUser, ChgUser: IDs and names, so we know which
+  // IDs are taken) — never fingerprint templates (EnrollFP, OpLog).
   text(
     res,
     [
@@ -66,7 +97,7 @@ router.get(['/cdata', '/cdata.aspx'], async (req, res) => {
       'Delay=30',
       'TransTimes=00:00;14:05',
       'TransInterval=1',
-      'TransFlag=TransData AttLog',
+      'TransFlag=TransData AttLog EnrollUser ChgUser',
       'TimeZone=5.5',
       'Realtime=1',
       'Encrypt=None',
@@ -75,18 +106,67 @@ router.get(['/cdata', '/cdata.aspx'], async (req, res) => {
 });
 
 router.post(['/cdata', '/cdata.aspx'], async (req, res) => {
-  const { body } = await logRequest(req);
+  const { sn, body } = await logRequest(req);
   const lines = body.split('\n').filter((l) => l.trim()).length;
+  const device = await seen(sn);
+  const table = String(req.query.table || '').toUpperCase();
+  if (device) {
+    try {
+      if (table === 'ATTLOG') await fp.recordPunches(device, fp.parseAttlog(body));
+      else await fp.rememberPins(device.sn, fp.parseUserPins(body));
+    } catch (e) {
+      console.error('[iclock] cdata failed', e.message);
+      // No "OK": the machine keeps the data and sends it again later.
+      return res.status(500).type('text/plain').send('ERROR');
+    }
+  }
   text(res, `OK: ${lines}`);
 });
 
 router.get(['/getrequest', '/getrequest.aspx'], async (req, res) => {
-  await logRequest(req);
-  text(res, 'OK');
+  const { sn } = await logRequest(req);
+  const device = await seen(sn, req.query.INFO);
+  if (!device) return text(res, 'OK');
+  const cmds = await db.query(
+    `update device_commands set status = 'sent', sent_at = now()
+     where id in (
+       select id from device_commands
+       where sn = $1 and (status = 'pending' or (status = 'sent' and sent_at < now() - interval '${RESEND_MINUTES} minutes'))
+       order by id limit ${COMMANDS_PER_POLL}
+     ) returning *`,
+    [device.sn],
+  );
+  if (!cmds.length) return text(res, 'OK');
+  cmds.sort((a, b) => Number(a.id) - Number(b.id));
+  text(res, cmds.map((c) => `C:${c.id}:${render(c, device.cmd_style)}`).join('\n') + '\n');
 });
 
 router.post(['/devicecmd', '/devicecmd.aspx'], async (req, res) => {
-  await logRequest(req);
+  const { sn, body } = await logRequest(req);
+  const device = await seen(sn);
+  if (device) {
+    let switchStyle = false;
+    for (const line of body.split('\n')) {
+      const p = new URLSearchParams(line.trim());
+      const id = p.get('ID');
+      const ret = Number(p.get('Return'));
+      if (!/^\d+$/.test(id || '') || Number.isNaN(ret)) continue;
+      const cmd = await db.one(
+        `update device_commands set status = $3, result = $4, done_at = now()
+         where id = $1 and sn = $2 returning *`,
+        [id, device.sn, ret >= 0 ? 'done' : 'failed', `Return=${ret}`],
+      );
+      if (cmd && ret < 0 && cmd.kind === 'user' && device.cmd_style === 'v2') switchStyle = true;
+    }
+    if (switchStyle) {
+      // This firmware does not know "DATA USER": use the newer command and try again.
+      await db.query("update devices set cmd_style = 'v3' where sn = $1", [device.sn]);
+      await db.query(
+        "update device_commands set status = 'pending', sent_at = null where sn = $1 and kind = 'user' and status = 'failed'",
+        [device.sn],
+      );
+    }
+  }
   text(res, 'OK');
 });
 

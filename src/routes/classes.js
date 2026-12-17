@@ -13,6 +13,8 @@ const toPublic = (c, studentCount = 0) => ({
   id: c.id,
   name: c.name,
   studentCount,
+  // Fingerprint attendance: unpunched students are absent after this time (HH:MM, India).
+  cutoffTime: c.cutoff_time ?? null,
   createdAt: c.created_at,
 });
 
@@ -38,27 +40,32 @@ router.get('/', async (req, res) => {
   res.json({ classes: classes.map((c) => toPublic(c, c.student_count)) });
 });
 
-const nameSchema = s.z.object({
-  name: s.z.string().trim().min(1, 'Please enter a class name').max(60),
-});
+const nameField = s.z.string().trim().min(1, 'Please enter a class name').max(60);
+const cutoffField = s.z
+  .string()
+  .regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use time format HH:MM')
+  .nullable();
+const nameSchema = s.z.object({ name: nameField, cutoffTime: cutoffField.optional() });
+const updateSchema = s.z.object({ name: nameField.optional(), cutoffTime: cutoffField.optional() });
 
 router.post('/', validate(nameSchema), async (req, res) => {
   await assertUniqueName(req.instituteId, req.body.name);
   const c = await db.one(
-    'insert into classes (institute_id, name, name_key) values ($1, $2, $3) returning *',
-    [req.instituteId, req.body.name, nameKey(req.body.name)],
+    'insert into classes (institute_id, name, name_key, cutoff_time) values ($1, $2, $3, $4) returning *',
+    [req.instituteId, req.body.name, nameKey(req.body.name), req.body.cutoffTime ?? null],
   );
   res.status(201).json({ class: toPublic(c) });
 });
 
-router.patch('/:id', validate(nameSchema), async (req, res) => {
+router.patch('/:id', validate(updateSchema), async (req, res) => {
   const c = await findOwned('classes', req.params.id, req.instituteId, 'Class');
-  await assertUniqueName(req.instituteId, req.body.name, c.id);
-  const updated = await db.one('update classes set name = $2, name_key = $3 where id = $1 returning *', [
-    c.id,
-    req.body.name,
-    nameKey(req.body.name),
-  ]);
+  const name = req.body.name ?? c.name;
+  if ('name' in req.body) await assertUniqueName(req.instituteId, name, c.id);
+  const cutoff = 'cutoffTime' in req.body ? req.body.cutoffTime : c.cutoff_time;
+  const updated = await db.one(
+    'update classes set name = $2, name_key = $3, cutoff_time = $4 where id = $1 returning *',
+    [c.id, name, nameKey(name), cutoff],
+  );
   res.json({ class: toPublic(updated, await countStudents(c.id)) });
 });
 

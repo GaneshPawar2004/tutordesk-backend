@@ -1,0 +1,236 @@
+const { describe, it, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const { api, setup, teardown, auth, registerOwner } = require('./helpers');
+const fp = require('../src/utils/fingerprint');
+
+const SN = 'NFZ8240400324';
+const { date: TODAY, time: NOW } = fp.nowIST();
+
+const punch = (lines) =>
+  api()
+    .post(`/iclock/cdata.aspx?SN=${SN}&table=ATTLOG&Stamp=9999`)
+    .set('Content-Type', 'text/plain')
+    .send(lines.map(([pin, date, time]) => `${pin}\t${date} ${time}\t0\t1\t0\t0\t0`).join('\n') + '\n')
+    .expect(200);
+
+const poll = () => api().get(`/iclock/getrequest.aspx?SN=${SN}&INFO=Ver 8.0.4.3,129,155,4976,192.168.1.50`).expect(200);
+const reply = (id, ret) =>
+  api()
+    .post(`/iclock/devicecmd.aspx?SN=${SN}`)
+    .set('Content-Type', 'text/plain')
+    .send(`ID=${id}&Return=${ret}&CMD=DATA\n`)
+    .expect(200);
+const commandIds = (text) => [...text.matchAll(/^C:(\d+):/gm)].map((m) => m[1]);
+
+describe('fingerprint attendance', () => {
+  let h;
+  let class8;
+  let class9;
+  const st = {};
+
+  before(async () => {
+    await setup();
+    const owner = await registerOwner('fp@example.com', '9000000001');
+    h = auth(owner.token);
+    class8 = (await api().post('/api/v1/classes').set(h).send({ name: 'Class 8' }).expect(201)).body.class;
+    class9 = (await api().post('/api/v1/classes').set(h).send({ name: 'Class 9' }).expect(201)).body.class;
+    const add = async (name, extra = {}) =>
+      (await api().post(`/api/v1/classes/${class8.id}/students`).set(h).send({ name, ...extra }).expect(201)).body
+        .student;
+    st.rahul = await add('Rahul', { parentMobile: '9876543210' });
+    st.priya = await add('Priya', { parentMobile: '9876543211' });
+    st.amit = await add('Amit');
+  });
+  after(teardown);
+
+  it('gives no Machine IDs before a machine is linked', () => {
+    assert.equal(st.rahul.machineId, null);
+  });
+
+  it('only logs punches of a machine that is not linked', async () => {
+    await punch([['1', '2026-11-01', '09:00:00']]);
+    const res = await api().get('/api/v1/devices').set(h).expect(200);
+    assert.deepEqual(res.body.devices, []);
+    assert.equal(res.body.lastPunch, null);
+  });
+
+  it('links the machine and numbers students, skipping IDs the machine used', async () => {
+    const res = await api().post('/api/v1/devices').set(h).send({ sn: SN.toLowerCase() }).expect(201);
+    assert.equal(res.body.devices[0].sn, SN);
+    assert.equal(res.body.studentsWithoutId, 0);
+    assert.equal(res.body.attendanceSms, 'absent');
+    const list = (await api().get('/api/v1/devices/students').set(h).expect(200)).body.students;
+    assert.deepEqual(
+      list.map((x) => [x.name, x.machineId]),
+      [
+        ['Rahul', 2],
+        ['Priya', 3],
+        ['Amit', 4],
+      ],
+    );
+  });
+
+  it('does not let another tuition link the same machine', async () => {
+    const other = await registerOwner('fp2@example.com', '9000000002');
+    await api().post('/api/v1/devices').set(auth(other.token)).send({ sn: SN }).expect(409);
+  });
+
+  it('numbers new students and keeps the ID of copies', async () => {
+    const neha = (
+      await api().post(`/api/v1/classes/${class8.id}/students`).set(h).send({ name: 'Neha' }).expect(201)
+    ).body.student;
+    assert.equal(neha.machineId, 5);
+    st.neha = neha;
+    await api()
+      .post(`/api/v1/classes/${class8.id}/students/copy`)
+      .set(h)
+      .send({ to: class9.id, students: [st.rahul.id] })
+      .expect(201);
+    const copy = (await api().get(`/api/v1/classes/${class9.id}/students`).set(h).expect(200)).body.students[0];
+    assert.equal(copy.machineId, 2);
+  });
+
+  it('refuses a Machine ID that belongs to another child', async () => {
+    const res = await api().patch(`/api/v1/students/${st.amit.id}`).set(h).send({ machineId: 3 }).expect(409);
+    assert.match(res.body.error.message, /Priya/);
+  });
+
+  it('sends students to the machine, falling back to the newer command', async () => {
+    let res = await poll();
+    assert.match(res.text, /^C:\d+:DATA QUERY USERINFO$/m);
+    await reply(commandIds(res.text)[0], -1);
+
+    const sent = await api().post(`/api/v1/devices/${SN}/send-students`).set(h).expect(200);
+    assert.equal(sent.body.queued, 4);
+    assert.equal(sent.body.devices[0].users, 129);
+    res = await poll();
+    assert.match(res.text, /^C:\d+:DATA USER PIN=2\tName=Rahul\t/m);
+    const ids = commandIds(res.text);
+    assert.equal(ids.length, 4);
+    await reply(ids[0], -1002); // firmware does not know "DATA USER"
+    for (const id of ids.slice(1)) await reply(id, 0);
+    res = await poll();
+    assert.match(res.text, /^C:\d+:DATA UPDATE USERINFO PIN=2\tName=Rahul\t/m);
+    await reply(commandIds(res.text)[0], 0);
+
+    // Sending again only sends changes.
+    assert.equal((await api().post(`/api/v1/devices/${SN}/send-students`).set(h).expect(200)).body.queued, 0);
+    assert.equal((await poll()).text, 'OK');
+  });
+
+  it('marks a punch present in every class of the student, one SMS per child', async () => {
+    await api().patch('/api/v1/devices/settings').set(h).send({ attendanceSms: 'both' }).expect(200);
+    await punch([['2', TODAY, `${NOW}:05`]]);
+    await punch([['2', TODAY, `${NOW}:05`]]); // sent again after network trouble
+
+    for (const c of [class8, class9]) {
+      const day = (await api().get(`/api/v1/classes/${c.id}/attendance?date=${TODAY}`).set(h).expect(200)).body;
+      const r = day.records.find((x) => x.status === 'present' && x.source === 'machine');
+      assert.ok(r, `present in ${c.name}`);
+      assert.equal(r.punchedAt, NOW);
+      assert.equal(day.savedBy, 'Fingerprint machine');
+      assert.equal(day.version, 0);
+    }
+    const batches = (await api().get('/api/v1/sms/batches').set(h).expect(200)).body.batches;
+    const present = batches.filter((b) => b.kind === 'present');
+    assert.equal(present.length, 1);
+    assert.equal(present[0].total, 1);
+    const msgs = (await api().get(`/api/v1/sms/batches/${present[0].id}`).set(h).expect(200)).body.messages;
+    assert.match(msgs[0].body, /^Dear Parent, Rahul \(Class 8\) reached at \d{1,2}:\d{2} (am|pm) on /);
+  });
+
+  it('does not mark absent before the cutoff or in classes without punches', async () => {
+    const c10 = (await api().post('/api/v1/classes').set(h).send({ name: 'Class 10', cutoffTime: '00:00' }).expect(201))
+      .body.class;
+    assert.equal(c10.cutoffTime, '00:00');
+    await api().post(`/api/v1/classes/${c10.id}/students`).set(h).send({ name: 'Zoya' }).expect(201);
+    await api().patch(`/api/v1/classes/${class8.id}`).set(h).send({ cutoffTime: '23:59' }).expect(200);
+    if (NOW < '23:59') assert.equal(await fp.runCutoffs(), 0);
+    const day = (await api().get(`/api/v1/classes/${c10.id}/attendance?date=${TODAY}`).set(h).expect(200)).body;
+    assert.equal(day.saved, false);
+  });
+
+  it('marks unpunched students absent at the cutoff, once, with absence SMS', async () => {
+    const renamed = await api().patch(`/api/v1/classes/${class8.id}`).set(h).send({ cutoffTime: '00:00' }).expect(200);
+    assert.equal(renamed.body.class.name, 'Class 8');
+    assert.equal(await fp.runCutoffs(), 3); // Priya, Amit, Neha
+    assert.equal(await fp.runCutoffs(), 0);
+
+    const day = (await api().get(`/api/v1/classes/${class8.id}/attendance?date=${TODAY}`).set(h).expect(200)).body;
+    const byId = Object.fromEntries(day.records.map((r) => [r.student, r]));
+    assert.equal(byId[st.rahul.id].status, 'present');
+    for (const s of [st.priya, st.amit, st.neha]) {
+      assert.equal(byId[s.id].status, 'absent');
+      assert.equal(byId[s.id].source, 'auto');
+    }
+    assert.equal(day.version, 1);
+    const absent = (await api().get('/api/v1/sms/batches').set(h).expect(200)).body.batches.find(
+      (b) => b.kind === 'absent',
+    );
+    assert.equal(absent.total, 1); // only Priya has a number
+  });
+
+  it('refuses a save from a screen opened before the cutoff', async () => {
+    await api()
+      .put(`/api/v1/classes/${class8.id}/attendance`)
+      .set(h)
+      .send({ date: TODAY, version: 0, records: [{ student: st.priya.id, status: 'present' }] })
+      .expect(409);
+  });
+
+  it('turns an auto-absent into late present on a later punch', async () => {
+    await punch([['3', TODAY, '23:59:58']]);
+    const day = (await api().get(`/api/v1/classes/${class8.id}/attendance?date=${TODAY}`).set(h).expect(200)).body;
+    const priya = day.records.find((r) => r.student === st.priya.id);
+    assert.equal(priya.status, 'present');
+    assert.equal(priya.late, true);
+    assert.equal(priya.sms, 'dismissed');
+  });
+
+  it('never changes a teacher’s mark', async () => {
+    const day = (await api().get(`/api/v1/classes/${class8.id}/attendance?date=${TODAY}`).set(h).expect(200)).body;
+    const records = day.records.map((r) => ({
+      student: r.student,
+      status: r.student === st.amit.id ? 'absent' : r.status,
+    }));
+    records.find((r) => r.student === st.neha.id).status = 'leave';
+    const saved = (
+      await api()
+        .put(`/api/v1/classes/${class8.id}/attendance`)
+        .set(h)
+        .send({ date: TODAY, version: day.version, records })
+        .expect(200)
+    ).body;
+    const by = Object.fromEntries(saved.records.map((r) => [r.student, r]));
+    assert.equal(by[st.rahul.id].source, 'machine'); // unchanged by the teacher
+    assert.equal(by[st.neha.id].source, 'manual');
+    assert.equal(by[st.amit.id].source, 'auto'); // left as it was
+
+    await punch([['5', TODAY, '23:59:59']]); // Neha punches, but the teacher marked leave
+    const after = (await api().get(`/api/v1/classes/${class8.id}/attendance?date=${TODAY}`).set(h).expect(200)).body;
+    const neha = after.records.find((r) => r.student === st.neha.id);
+    assert.equal(neha.status, 'leave');
+    assert.equal(neha.punchedAt, '23:59');
+  });
+
+  it('lists punches of IDs no student has, and ignores very old punches', async () => {
+    await punch([
+      ['99', TODAY, '08:00:00'],
+      ['4', '2020-01-01', '08:00:00'],
+    ]);
+    const res = (await api().get('/api/v1/devices').set(h).expect(200)).body;
+    assert.deepEqual(res.unknownToday, [{ machineId: '99', time: '08:00' }]);
+    assert.ok(res.punchedToday >= 4);
+  });
+
+  it('learns user IDs the machine uploads and skips them', async () => {
+    await api()
+      .post(`/iclock/cdata.aspx?SN=${SN}&table=OPERLOG&Stamp=1`)
+      .set('Content-Type', 'text/plain')
+      .send('USER PIN=6\tName=OLD TEACHER\tPri=0\nFP PIN=6\tFID=0\tTMP=AAAA\n')
+      .expect(200);
+    const sam = (await api().post(`/api/v1/classes/${class8.id}/students`).set(h).send({ name: 'Sam' }).expect(201))
+      .body.student;
+    assert.equal(sam.machineId, 7); // 6 is on the machine already
+  });
+});

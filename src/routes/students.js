@@ -7,6 +7,7 @@ const { requireOwner, canAccessFees } = require('../middleware/auth');
 const { findOwned } = require('../utils/scope');
 const { badRequest, conflict, forbidden, notFound } = require('../utils/errors');
 const s = require('../utils/schemas');
+const { nextMachineId } = require('../utils/fingerprint');
 
 const router = express.Router();
 
@@ -28,6 +29,8 @@ const studentFields = {
     s.z.iso.date('Use date format YYYY-MM-DD'),
   ]),
   feesDueDate: s.nullableDate,
+  // User ID on the fingerprint machine; given automatically when left out.
+  machineId: s.z.number().int().min(1).max(99999999).nullable(),
 };
 // Missing fields get their column defaults.
 const createSchema = s.z.object(studentFields).partial().required({ name: true });
@@ -48,6 +51,20 @@ async function assertRollFree(classId, rollNo, exceptId) {
     [classId, rollNo, exceptId ?? null],
   );
   if (clash) throw conflict('Roll number already used in this class', 'DUPLICATE_ROLL');
+}
+
+/**
+ * A Machine ID belongs to one child: only copies of the same student (same
+ * name) in other classes may share it.
+ */
+async function assertMachineIdFree(instituteId, machineId, name, exceptId) {
+  if (!machineId) return;
+  const clash = await db.one(
+    `select name from students where institute_id = $1 and machine_id = $2 and id is distinct from $3
+       and lower(trim(name)) <> lower(trim($4)) limit 1`,
+    [instituteId, machineId, exceptId ?? null, name],
+  );
+  if (clash) throw conflict(`Machine ID ${machineId} is already given to ${clash.name}`, 'DUPLICATE_MACHINE_ID');
 }
 
 // ---- Class-scoped ----------------------------------------------------------
@@ -98,6 +115,11 @@ router.post('/classes/:classId/students', validate(createSchema), async (req, re
     for (const f of FEE_FIELDS) delete req.body[f];
   }
   await assertRollFree(c.id, req.body.rollNo);
+  if (req.body.machineId === undefined) {
+    req.body.machineId = await nextMachineId(req.instituteId, req.body.name, req.body.parentMobile);
+  } else {
+    await assertMachineIdFree(req.instituteId, req.body.machineId, req.body.name);
+  }
   const data = { ...db.toColumns(req.body, Student.COLUMNS), institute_id: req.instituteId, class_id: c.id };
   const st = await db.one(...db.insertSql('students', data));
   res.status(201).json({ student: Student.toPublic(st, canAccessFees(req.user)) });
@@ -135,10 +157,10 @@ router.post(
         if (st.roll_no) taken.add(st.roll_no);
         await t.query(
           `insert into students (institute_id, class_id, name, father_name, contact, parent_mobile,
-             roll_no, email, date_of_birth)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+             roll_no, email, date_of_birth, machine_id)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
           [req.instituteId, to.id, st.name, st.father_name, st.contact, st.parent_mobile, st.roll_no, st.email,
-            st.date_of_birth],
+            st.date_of_birth, st.machine_id],
         );
         copied += 1;
       }
@@ -158,6 +180,9 @@ router.patch('/students/:id', validate(updateSchema), async (req, res) => {
   let st = await findOwned('students', req.params.id, req.instituteId, 'Student');
   assertFeeEdit(req.user, req.body);
   if ('rollNo' in req.body) await assertRollFree(st.class_id, req.body.rollNo, st.id);
+  if (req.body.machineId) {
+    await assertMachineIdFree(req.instituteId, req.body.machineId, req.body.name ?? st.name, st.id);
+  }
   const changes = db.toColumns(req.body, Student.COLUMNS);
   if (Object.keys(changes).length) st = await db.one(...db.updateSql('students', st.id, changes));
   if (req.body.disabled === true) await stopPendingSms(st.id);

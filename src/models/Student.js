@@ -42,6 +42,8 @@ function toPublic(st, withFees = true) {
     email: st.email,
     dateOfBirth: st.date_of_birth,
     disabled: st.disabled,
+    // User ID on the fingerprint machine (null = none).
+    machineId: st.machine_id ?? null,
     // Changes whenever the photo changes (null = no photo); fetch GET /students/:id/photo.
     photoUpdatedAt: st.photo_updated_at ?? null,
     createdAt: st.created_at,
@@ -79,6 +81,7 @@ const COLUMNS = {
   feeStart: 'fee_start',
   feesDueDate: 'fees_due_date',
   disabled: 'disabled',
+  machineId: 'machine_id',
 };
 
 module.exports = { toPublic, feesDue, totalDue, monthsBilled, round2, COLUMNS };

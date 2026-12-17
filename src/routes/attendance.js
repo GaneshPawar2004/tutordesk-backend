@@ -5,6 +5,7 @@ const validate = require('../middleware/validate');
 const { findOwned, todayIST } = require('../utils/scope');
 const { ApiError, badRequest } = require('../utils/errors');
 const { findOrCreateBatch, addMessages, batchMessages, messageToPublic, dmy } = require('../utils/smsQueue');
+const { absentKey, absentText } = require('../utils/fingerprint');
 const s = require('../utils/schemas');
 
 const router = express.Router({ mergeParams: true });
@@ -15,13 +16,13 @@ const countOf = (records) => {
   return counts;
 };
 
-const absentKey = (classId, date) => `absent:${classId}:${date}`;
-
 /**
  * Attendance of a class for a date: every active student with their saved
  * status (unsaved students default to present, saved: false), who saved it and
  * when, its version (send it back when saving), each student's absence-SMS
  * status, and the history of changes made after the first save.
+ * Fingerprint attendance: each record's source (manual | machine | auto =
+ * absent at the cutoff), punch time and whether it was after the cutoff.
  */
 async function loadDay(c, date) {
   const [doc, students, sms] = await Promise.all([
@@ -32,7 +33,7 @@ async function loadDay(c, date) {
       [c.id, date],
     ),
     db.query(
-      `select st.id, st.name, r.status, r.note from students st
+      `select st.id, st.name, r.status, r.note, r.source, r.punched_at from students st
        left join attendance a on a.class_id = st.class_id and a.date = $2
        left join attendance_records r on r.attendance_id = a.id and r.student_id = st.id
        where st.class_id = $1 and not st.disabled
@@ -55,6 +56,10 @@ async function loadDay(c, date) {
     saved: Boolean(st.status),
     // sent | pending | failed | dismissed | null (no absence SMS for this day)
     sms: smsOf.get(st.id) ?? null,
+    // Fingerprint: who set the status, first punch (HH:MM) and if it was after the cutoff.
+    source: st.status ? st.source : null,
+    punchedAt: st.punched_at ?? null,
+    late: Boolean(st.punched_at && c.cutoff_time && st.punched_at > c.cutoff_time),
   }));
   const changes = doc
     ? await db.query(
@@ -70,7 +75,9 @@ async function loadDay(c, date) {
     date,
     saved: Boolean(doc),
     version: doc?.version ?? null,
-    savedBy: doc?.marked_by_name ?? null,
+    // Days only the fingerprint machine has marked have no teacher yet.
+    savedBy: doc ? (doc.marked_by_name ?? (doc.marked_by ? null : 'Fingerprint machine')) : null,
+    cutoffTime: c.cutoff_time ?? null,
     savedAt: doc?.updated_at ?? null,
     records,
     counts: countOf(records),
@@ -125,7 +132,8 @@ router.put('/', validate(saveSchema), async (req, res) => {
        where a.class_id = $1 and a.date = $2 for update of a`,
       [c.id, date],
     );
-    if (version !== undefined && (existing?.version ?? null) !== version) {
+    // Version 0 = only the fingerprint machine has marked it (same as not saved).
+    if (version !== undefined && (existing?.version || null) !== (version || null)) {
       throw new ApiError(
         409,
         'ATTENDANCE_CHANGED',
@@ -179,7 +187,10 @@ router.put('/', validate(saveSchema), async (req, res) => {
       await t.query(
         `insert into attendance_records (attendance_id, student_id, position, status, note) values ${rows.join(', ')}
          on conflict (attendance_id, student_id) do update
-           set status = excluded.status, position = excluded.position, note = excluded.note`,
+           set status = excluded.status, position = excluded.position, note = excluded.note,
+             -- A fingerprint/cutoff mark the teacher left unchanged keeps its source.
+             source = case when attendance_records.status = excluded.status then attendance_records.source
+                           else 'manual' end`,
         params,
       );
     }
@@ -234,7 +245,7 @@ router.post('/sms', validate(s.z.object({ date: s.isoDate })), async (req, res) 
         student: st.id,
         name: st.name,
         phone: st.phone,
-        body: `Dear Parent, ${st.name} (${c.name}) was absent on ${dmy(date)}.`,
+        body: absentText(st.name, c.name, date),
       })),
     );
     return b;

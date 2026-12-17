@@ -1,0 +1,377 @@
+/**
+ * Fingerprint attendance (eSSL / ZKTeco machines, see routes/iclock.js).
+ *
+ *  - A punch marks every active student with that Machine ID present for the
+ *    day (copies of one student in several classes share the ID).
+ *  - A teacher's own mark always wins: a punch never changes it.
+ *  - At a class's cutoff time, students of the class who have no mark are
+ *    marked absent ("auto") — but only if someone of that class punched that
+ *    day, so holidays and days the class does not meet stay untouched.
+ *  - A punch after the cutoff turns an auto-absent into present (late).
+ *  - Parent SMS (institutes.attendance_sms) go to the Pending SMS queue; the
+ *    app sends them from the teacher's SIM.
+ */
+const db = require('../db');
+const { findOrCreateBatch, addMessages, dmy } = require('./smsQueue');
+
+const IST = 'Asia/Kolkata';
+
+/** { date: 'YYYY-MM-DD', time: 'HH:MM' } in India time. */
+function nowIST(now = new Date()) {
+  const p = Object.fromEntries(
+    new Intl.DateTimeFormat('en-GB', {
+      timeZone: IST,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    })
+      .formatToParts(now)
+      .map((x) => [x.type, x.value]),
+  );
+  return { date: `${p.year}-${p.month}-${p.day}`, time: `${p.hour}:${p.minute}` };
+}
+
+/** "17:02" → "5:02 pm". */
+function time12(hhmm) {
+  const [h, m] = hhmm.split(':').map(Number);
+  return `${h % 12 || 12}:${String(m).padStart(2, '0')} ${h < 12 ? 'am' : 'pm'}`;
+}
+
+const absentKey = (classId, date) => `absent:${classId}:${date}`;
+const presentKey = (date) => `present:${date}`;
+
+const absentText = (name, className, date) => `Dear Parent, ${name} (${className}) was absent on ${dmy(date)}.`;
+const presentText = (name, className, date, hhmm) =>
+  `Dear Parent, ${name} (${className}) reached at ${time12(hhmm)} on ${dmy(date)}.`;
+
+const sendsAbsent = (mode) => mode === 'absent' || mode === 'both';
+const sendsPresent = (mode) => mode === 'present' || mode === 'both';
+
+const phoneSql = "coalesce(nullif(st.parent_mobile, ''), st.contact)";
+
+/** Machine punches older than this are stored but do not change attendance. */
+const MAX_PAST_DAYS = 31;
+
+const daysBetween = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 86400000);
+
+/** ATTLOG body → [{ pin, date, time }]: "PIN \t YYYY-MM-DD HH:MM:SS \t …" per line. */
+function parseAttlog(body) {
+  const out = [];
+  for (const line of String(body || '').split('\n')) {
+    const m = /^\s*([0-9A-Za-z]{1,20})\t(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})/.exec(line);
+    if (m) out.push({ pin: m[1], date: m[2], time: m[3] });
+  }
+  return out;
+}
+
+/** User IDs in a user upload ("USER PIN=12\tName=…" or "PIN=12\tName=…" lines). */
+function parseUserPins(body) {
+  const pins = new Set();
+  for (const line of String(body || '').split('\n')) {
+    const m = /^\s*(?:USER\s+)?PIN=([0-9A-Za-z]{1,20})\b/.exec(line);
+    if (m) pins.add(m[1]);
+  }
+  return [...pins];
+}
+
+/** Remembers that [pins] exist on machine [sn]. */
+async function rememberPins(sn, pins) {
+  if (!pins.length) return;
+  await db.query(
+    `insert into device_users (sn, pin) select $1, unnest($2::text[]) on conflict do nothing`,
+    [sn, pins],
+  );
+}
+
+/** Attendance doc of a class/day, created (version 0, no teacher) if missing. Inside a transaction. */
+async function attendanceDoc(t, instituteId, classId, date) {
+  const found = await t.one('select id from attendance where class_id = $1 and date = $2', [classId, date]);
+  if (found) return found.id;
+  const made = await t.one(
+    `insert into attendance (institute_id, class_id, date, version) values ($1, $2, $3, 0)
+     on conflict (class_id, date) do nothing returning id`,
+    [instituteId, classId, date],
+  );
+  return made ? made.id : (await t.one('select id from attendance where class_id = $1 and date = $2', [classId, date])).id;
+}
+
+/**
+ * Applies one new punch. [live]: the punch is from today (stale punches
+ * uploaded later still mark attendance, but send no "reached" SMS).
+ */
+async function applyPunch(instituteId, { pin, date, time }, live) {
+  const machineId = Number(pin);
+  if (!Number.isInteger(machineId) || machineId <= 0 || machineId > 2147483647) return;
+  const students = await db.query(
+    `select st.id, st.name, st.class_id, ${phoneSql} as phone, c.name as class_name
+     from students st join classes c on c.id = st.class_id
+     where st.institute_id = $1 and st.machine_id = $2 and not st.disabled
+     order by st.created_at`,
+    [instituteId, machineId],
+  );
+  if (!students.length) return;
+  const hhmm = time.slice(0, 5);
+
+  const nowPresent = await db.tx(async (t) => {
+    const marked = [];
+    for (const st of students) {
+      const docId = await attendanceDoc(t, instituteId, st.class_id, date);
+      const rec = await t.one(
+        `select status, source, punched_at from attendance_records
+         where attendance_id = $1 and student_id = $2 for update`,
+        [docId, st.id],
+      );
+      if (!rec) {
+        await t.query(
+          `insert into attendance_records (attendance_id, student_id, position, status, source, punched_at)
+           values ($1, $2, (select coalesce(max(position) + 1, 0) from attendance_records where attendance_id = $1),
+             'present', 'machine', $3)
+           on conflict (attendance_id, student_id) do nothing`,
+          [docId, st.id, hhmm],
+        );
+        marked.push(st);
+      } else if (rec.source === 'auto' && rec.status === 'absent') {
+        // Came after the cutoff: present (late); the absence SMS is no longer needed.
+        await t.query(
+          `update attendance_records set status = 'present', source = 'machine', punched_at = $3
+           where attendance_id = $1 and student_id = $2`,
+          [docId, st.id, hhmm],
+        );
+        await t.query(
+          `update sms_messages m set status = 'dismissed', claimed_by = null, claimed_until = null
+           from sms_batches b
+           where b.id = m.batch_id and b.institute_id = $1 and b.dedupe_key = $2
+             and m.status in ('pending', 'failed') and m.student_id = $3`,
+          [instituteId, absentKey(st.class_id, date), st.id],
+        );
+        marked.push(st);
+      } else if (!rec.punched_at) {
+        // Teacher already marked them: keep the mark, just note the punch time.
+        await t.query(
+          'update attendance_records set punched_at = $3 where attendance_id = $1 and student_id = $2',
+          [docId, st.id, hhmm],
+        );
+      }
+    }
+    return marked;
+  });
+
+  if (!live || !nowPresent.length) return;
+  const { attendance_sms: mode } = await db.one('select attendance_sms from institutes where id = $1', [instituteId]);
+  if (!sendsPresent(mode)) return;
+  // One message per child, even when they are in several classes.
+  const st = nowPresent.find((x) => x.phone);
+  if (!st) return;
+  await db.tx(async (t) => {
+    const batch = await findOrCreateBatch(t, {
+      instituteId,
+      classId: null,
+      kind: 'present',
+      title: `Present on ${dmy(date)} (fingerprint)`,
+      key: presentKey(date),
+      userId: null,
+    });
+    const already = await t.one(
+      'select 1 as x from sms_messages where batch_id = $1 and phone = $2 and lower(name) = lower($3)',
+      [batch.id, st.phone, st.name],
+    );
+    if (already) return;
+    await addMessages(t, batch.id, [
+      { student: st.id, name: st.name, phone: st.phone, body: presentText(st.name, st.class_name, date, hhmm) },
+    ]);
+  });
+}
+
+/** Stores new punches of a linked machine and marks attendance. Returns how many were new. */
+async function recordPunches(device, punches, today = nowIST().date) {
+  await rememberPins(device.sn, [...new Set(punches.map((p) => p.pin))]);
+  let fresh = 0;
+  for (const p of punches) {
+    const row = await db.one(
+      `insert into punches (institute_id, sn, pin, date, time) values ($1, $2, $3, $4, $5)
+       on conflict (sn, pin, date, time) do nothing returning id`,
+      [device.institute_id, device.sn, p.pin, p.date, p.time],
+    );
+    if (!row) continue;
+    fresh += 1;
+    if (p.date > today || daysBetween(p.date, today) > MAX_PAST_DAYS) continue;
+    try {
+      await applyPunch(device.institute_id, p, p.date === today);
+    } catch (e) {
+      console.error('[fingerprint] punch failed', p.pin, p.date, e.message);
+    }
+  }
+  return fresh;
+}
+
+/**
+ * Marks absent the students of [c] (class row + attendance_sms) who have no
+ * mark today. Returns the number marked absent, or null if nobody of the
+ * class punched (then nothing is done — checked again next minute).
+ */
+async function closeClass(c, date) {
+  const result = await db.tx(async (t) => {
+    const doc = await t.one('select * from attendance where class_id = $1 and date = $2 for update', [c.id, date]);
+    if (!doc || doc.cutoff_done) return null;
+    const punched = await t.one(
+      'select 1 as x from attendance_records where attendance_id = $1 and punched_at is not null limit 1',
+      [doc.id],
+    );
+    if (!punched) return null;
+    const missing = await t.query(
+      `select st.id, st.name, ${phoneSql} as phone from students st
+       where st.class_id = $1 and not st.disabled
+         and not exists (select 1 from attendance_records r where r.attendance_id = $2 and r.student_id = st.id)
+       order by st.created_at`,
+      [c.id, doc.id],
+    );
+    if (missing.length) {
+      const params = [doc.id];
+      const rows = missing.map((st, i) => {
+        params.push(st.id, i);
+        return `($1, $${params.length - 1}, (select coalesce(max(position) + 1, 0) from attendance_records where attendance_id = $1) + $${params.length}, 'absent', 'auto')`;
+      });
+      await t.query(
+        `insert into attendance_records (attendance_id, student_id, position, status, source)
+         values ${rows.join(', ')} on conflict (attendance_id, student_id) do nothing`,
+        params,
+      );
+    }
+    // Version bump: a screen opened before the cutoff must reload before saving over it.
+    await t.query(
+      `update attendance set cutoff_done = true, version = version + ${missing.length ? 1 : 0} where id = $1`,
+      [doc.id],
+    );
+    if (missing.length && sendsAbsent(c.attendance_sms)) {
+      const withPhone = missing.filter((st) => st.phone);
+      if (withPhone.length) {
+        const batch = await findOrCreateBatch(t, {
+          instituteId: c.institute_id,
+          classId: c.id,
+          kind: 'absent',
+          title: `${c.name} · Absent on ${dmy(date)}`,
+          key: absentKey(c.id, date),
+          userId: null,
+        });
+        await addMessages(
+          t,
+          batch.id,
+          withPhone.map((st) => ({ student: st.id, name: st.name, phone: st.phone, body: absentText(st.name, c.name, date) })),
+        );
+      }
+    }
+    return missing.length;
+  });
+  if (result) console.log(`[fingerprint] ${c.name}: ${result} marked absent at cutoff ${c.cutoff_time}`);
+  return result;
+}
+
+/** Closes every class whose cutoff time has passed today (runs every minute). */
+async function runCutoffs(now = new Date()) {
+  const { date, time } = nowIST(now);
+  const due = await db.query(
+    `select c.id, c.name, c.institute_id, c.cutoff_time, i.attendance_sms
+     from classes c join institutes i on i.id = c.institute_id
+     join attendance a on a.class_id = c.id and a.date = $1 and not a.cutoff_done
+     where c.cutoff_time is not null and c.cutoff_time <= $2
+       and exists (select 1 from devices d where d.institute_id = c.institute_id)`,
+    [date, time],
+  );
+  let marked = 0;
+  for (const c of due) {
+    try {
+      marked += (await closeClass(c, date)) || 0;
+    } catch (e) {
+      console.error('[fingerprint] cutoff failed', c.id, e.message);
+    }
+  }
+  return marked;
+}
+
+let timer = null;
+/** Starts the once-a-minute cutoff check (not in tests). */
+function startCutoffTimer() {
+  if (timer) return;
+  timer = setInterval(() => runCutoffs().catch((e) => console.error('[fingerprint] cutoffs', e.message)), 60 * 1000);
+  timer.unref();
+}
+
+// ---- Machine IDs -------------------------------------------------------------
+/**
+ * Gives a Machine ID to every student of the institute without one, skipping
+ * IDs already used by students or known to exist on its machines. A student
+ * with the same name and parent mobile as one that has an ID (a copy in
+ * another class) gets the same ID. Inside a transaction. Returns how many got one.
+ */
+async function assignMachineIds(t, instituteId) {
+  const all = await t.query(
+    `select id, name, parent_mobile, machine_id from students where institute_id = $1 order by created_at`,
+    [instituteId],
+  );
+  const need = all.filter((st) => !st.machine_id);
+  if (!need.length) return 0;
+  const taken = new Set(all.filter((st) => st.machine_id).map((st) => st.machine_id));
+  for (const r of await t.query(
+    `select pin from device_users u join devices d on d.sn = u.sn where d.institute_id = $1`,
+    [instituteId],
+  )) {
+    if (/^\d+$/.test(r.pin)) taken.add(Number(r.pin));
+  }
+  const person = (st) => `${st.name.trim().toLowerCase()}|${st.parent_mobile}`;
+  const idOf = new Map(all.filter((st) => st.machine_id).map((st) => [person(st), st.machine_id]));
+  let next = 1;
+  for (const st of need) {
+    let id = idOf.get(person(st));
+    if (!id) {
+      while (taken.has(next)) next += 1;
+      id = next;
+      taken.add(id);
+      idOf.set(person(st), id);
+    }
+    await t.query('update students set machine_id = $2 where id = $1', [st.id, id]);
+  }
+  return need.length;
+}
+
+/** Next free Machine ID for one new student (null if the institute has no machine). */
+async function nextMachineId(instituteId, name, parentMobile) {
+  const hasDevice = await db.one('select 1 as x from devices where institute_id = $1 limit 1', [instituteId]);
+  if (!hasDevice) return null;
+  const same = await db.one(
+    `select machine_id from students where institute_id = $1 and machine_id is not null
+       and lower(trim(name)) = lower(trim($2)) and parent_mobile = $3 limit 1`,
+    [instituteId, name, parentMobile || ''],
+  );
+  if (same) return same.machine_id;
+  const used = new Set(
+    (
+      await db.query(
+        `select machine_id as n from students where institute_id = $1 and machine_id is not null
+         union select pin::int from device_users u join devices d on d.sn = u.sn
+           where d.institute_id = $1 and u.pin ~ '^[0-9]{1,9}$'`,
+        [instituteId],
+      )
+    ).map((r) => r.n),
+  );
+  let next = 1;
+  while (used.has(next)) next += 1;
+  return next;
+}
+
+module.exports = {
+  nowIST,
+  time12,
+  absentKey,
+  absentText,
+  parseAttlog,
+  parseUserPins,
+  rememberPins,
+  recordPunches,
+  runCutoffs,
+  startCutoffTimer,
+  assignMachineIds,
+  nextMachineId,
+};

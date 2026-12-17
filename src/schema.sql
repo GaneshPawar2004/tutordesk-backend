@@ -293,3 +293,78 @@ create table if not exists device_log (
 -- Fingerprint templates are biometric data: scrub any that reached the log.
 update device_log set body = regexp_replace(body, 'TMP=[^\t\r\n]*', 'TMP=[removed]', 'g')
 where body ~ 'TMP=[^\[]';
+
+-- ---- Fingerprint machines: attendance ------------------------------------------
+-- A machine (by serial number) belongs to one institute once the owner links it.
+create table if not exists devices (
+  sn text primary key,
+  institute_id uuid not null references institutes (id) on delete cascade,
+  -- How this firmware takes user commands: v2 "DATA USER …", v3 "DATA UPDATE USERINFO …".
+  cmd_style text not null default 'v2' check (cmd_style in ('v2', 'v3')),
+  last_seen_at timestamptz,
+  users_count integer,
+  fingers_count integer,
+  created_at timestamptz not null default now()
+);
+create index if not exists devices_institute_idx on devices (institute_id);
+
+-- User IDs known to exist on a machine (seen in punches or user uploads), so
+-- Kaksha never gives a student an ID that already belongs to someone else there.
+create table if not exists device_users (
+  sn text not null references devices (sn) on delete cascade,
+  pin text not null,
+  primary key (sn, pin)
+);
+
+-- Commands waiting for a machine (it collects them every ~30 s).
+create table if not exists device_commands (
+  id bigserial primary key,
+  sn text not null references devices (sn) on delete cascade,
+  kind text not null check (kind in ('user', 'query_users')),
+  pin text not null default '',
+  name text not null default '',
+  status text not null default 'pending' check (status in ('pending', 'sent', 'done', 'failed')),
+  result text not null default '',
+  created_at timestamptz not null default now(),
+  sent_at timestamptz,
+  done_at timestamptz
+);
+create index if not exists device_commands_sn_idx on device_commands (sn, status, id);
+
+-- Every punch once (machines resend after network trouble). Local India time.
+create table if not exists punches (
+  id bigserial primary key,
+  institute_id uuid not null references institutes (id) on delete cascade,
+  sn text not null,
+  pin text not null,
+  date text not null check (date ~ '^\d{4}-\d{2}-\d{2}$'),
+  time text not null check (time ~ '^\d{2}:\d{2}:\d{2}$'),
+  created_at timestamptz not null default now(),
+  constraint punches_once unique (sn, pin, date, time)
+);
+create index if not exists punches_institute_date_idx on punches (institute_id, date);
+
+-- Machine ID = the student's user ID on the machine. Copies of one student in
+-- several classes share it, so one punch marks all their classes.
+alter table students add column if not exists machine_id integer;
+do $$ begin
+  alter table students add constraint students_machine_id_check check (machine_id > 0);
+exception when duplicate_object then null;
+end $$;
+create index if not exists students_machine_idx on students (institute_id, machine_id) where machine_id is not null;
+
+-- Time (HH:MM, India) after which students of the class who did not punch are absent.
+alter table classes add column if not exists cutoff_time text;
+-- Parent SMS from fingerprint attendance: off | absent | present | both.
+alter table institutes add column if not exists attendance_sms text not null default 'absent';
+do $$ begin
+  alter table institutes add constraint institutes_attendance_sms_check
+    check (attendance_sms in ('off', 'absent', 'present', 'both'));
+exception when duplicate_object then null;
+end $$;
+
+-- Who set a status: manual (teacher) | machine (punch) | auto (absent at cutoff).
+alter table attendance_records add column if not exists source text not null default 'manual';
+alter table attendance_records add column if not exists punched_at text; -- HH:MM of the first punch
+-- The cutoff already marked this class and day absent (done once).
+alter table attendance add column if not exists cutoff_done boolean not null default false;

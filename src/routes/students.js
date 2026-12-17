@@ -186,6 +186,7 @@ router.patch('/students/:id', validate(updateSchema), async (req, res) => {
   const changes = db.toColumns(req.body, Student.COLUMNS);
   if (Object.keys(changes).length) st = await db.one(...db.updateSql('students', st.id, changes));
   if (req.body.disabled === true) await stopPendingSms(st.id);
+  else if ('parentMobile' in req.body || 'contact' in req.body) await repointPendingSms(st);
   res.json({ student: Student.toPublic(st, canAccessFees(req.user)) });
 });
 
@@ -196,6 +197,21 @@ const stopPendingSms = (studentId) =>
      where student_id = $1 and status in ('pending', 'failed')`,
     [studentId],
   );
+
+/**
+ * SMS still waiting for this student follow a changed mobile number (they were
+ * queued with the number of that time); without any number they are stopped.
+ */
+async function repointPendingSms(st) {
+  const phone = st.parent_mobile || st.contact;
+  await db.query(
+    phone
+      ? `update sms_messages set phone = $2 where student_id = $1 and status in ('pending', 'failed')`
+      : `update sms_messages set status = 'dismissed', claimed_by = null, claimed_until = null
+         where student_id = $1 and status in ('pending', 'failed')`,
+    phone ? [st.id, phone] : [st.id],
+  );
+}
 
 // Payments, attendance records and marks of the student go with it (cascade).
 router.delete('/students/:id', requireOwner, async (req, res) => {

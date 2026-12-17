@@ -187,6 +187,15 @@ describe('fingerprint attendance', () => {
     assert.match(msgs[0].body, /^Dear Parent, Rahul \(Class 8\) reached at \d{1,2}:\d{2} (am|pm) on /);
   });
 
+  it('sends waiting SMS to the student’s new number', async () => {
+    await api().patch(`/api/v1/students/${st.rahul.id}`).set(h).send({ parentMobile: '9123456780' }).expect(200);
+    const batch = (await api().get('/api/v1/sms/batches').set(h).expect(200)).body.batches.find(
+      (b) => b.kind === 'present',
+    );
+    const msgs = (await api().get(`/api/v1/sms/batches/${batch.id}`).set(h).expect(200)).body.messages;
+    assert.equal(msgs[0].phone, '9123456780');
+  });
+
   it('does not mark absent before the cutoff or in classes without punches', async () => {
     const c10 = (await api().post('/api/v1/classes').set(h).send({ name: 'Class 10', cutoffTime: '00:00' }).expect(201))
       .body.class;

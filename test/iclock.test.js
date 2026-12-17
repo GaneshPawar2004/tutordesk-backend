@@ -13,6 +13,10 @@ describe('fingerprint machine (ADMS) test endpoint', () => {
     const res = await api().get(`/iclock/cdata?SN=${SN}&options=all&pushver=2.4.1`).expect(200);
     assert.match(res.text, new RegExp(`GET OPTION FROM: ${SN}`));
     assert.match(res.text, /TransFlag=/);
+    // Whole hours + a Date header 30 min ahead = India time on the machine.
+    assert.match(res.text, /^TimeZone=5$/m);
+    const ahead = Date.parse(res.headers.date) - Date.now();
+    assert.ok(ahead > 29 * 60 * 1000 && ahead <= 30 * 60 * 1000, `Date is ${ahead} ms ahead`);
   });
 
   it('accepts punches as plain text and counts them', async () => {

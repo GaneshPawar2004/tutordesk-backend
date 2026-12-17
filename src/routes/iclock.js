@@ -22,6 +22,19 @@ const router = express.Router();
 
 router.use(express.text({ type: () => true, limit: '2mb' }));
 
+/**
+ * Machines set their clock from our HTTP "Date" header (UTC) plus the
+ * TimeZone option — and this firmware reads TimeZone in whole hours only
+ * ("5.5" → 5), which left them exactly 30 minutes slow. So we say TimeZone=5
+ * and send a Date 30 minutes ahead: 5 h + 30 min = India time.
+ */
+const TZ_HOURS = 5;
+const TZ_EXTRA_MS = 30 * 60 * 1000;
+router.use((_req, res, next) => {
+  res.setHeader('Date', new Date(Date.now() + TZ_EXTRA_MS).toUTCString());
+  next();
+});
+
 const MAX_BODY = 20000; // keep the log small
 const MAX_ROWS = 2000;
 const COMMANDS_PER_POLL = 20;
@@ -99,7 +112,7 @@ router.get(['/cdata', '/cdata.aspx'], async (req, res) => {
       'TransTimes=00:00;14:05',
       'TransInterval=1',
       'TransFlag=TransData AttLog OpLog EnrollUser ChgUser',
-      'TimeZone=5.5',
+      `TimeZone=${TZ_HOURS}`,
       'Realtime=1',
       'Encrypt=None',
     ].join('\n'),

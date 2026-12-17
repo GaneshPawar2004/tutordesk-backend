@@ -368,3 +368,20 @@ alter table attendance_records add column if not exists source text not null def
 alter table attendance_records add column if not exists punched_at text; -- HH:MM of the first punch
 -- The cutoff already marked this class and day absent (done once).
 alter table attendance add column if not exists cutoff_done boolean not null default false;
+
+-- ---- Fingerprint machines: who is on the machine --------------------------------
+-- has_finger: the machine has a fingerprint for this ID (only yes/no is kept).
+-- kaksha: Kaksha created/took over this ID; other IDs belong to people outside
+-- Kaksha (e.g. an older app), so students must not be given them silently.
+alter table device_users add column if not exists has_finger boolean not null default false;
+alter table device_users add column if not exists kaksha boolean not null default false;
+-- When the machine first reported all its users (Kaksha gives IDs only after this).
+alter table devices add column if not exists users_reported_at timestamptz;
+-- Fingerprints the machine reported before has_finger existed (setup log).
+insert into device_users (sn, pin, has_finger)
+select distinct l.sn, m[1], true from device_log l
+  cross join lateral regexp_matches(l.body, 'FP PIN=([0-9]+)\tFID=[0-9]+\t[^\n]*Valid=1', 'g') m
+  join devices d on d.sn = l.sn
+on conflict (sn, pin) do update set has_finger = true;
+update devices d set users_reported_at = c.done_at from device_commands c
+where c.sn = d.sn and c.kind = 'query_users' and c.status = 'done' and d.users_reported_at is null;

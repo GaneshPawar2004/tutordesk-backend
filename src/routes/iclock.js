@@ -83,9 +83,10 @@ const text = (res, s) => res.type('text/plain').send(s);
 router.get(['/cdata', '/cdata.aspx'], async (req, res) => {
   const { sn } = await logRequest(req);
   await seen(sn);
-  // Handshake: the machine's settings for talking to us. Punches (AttLog) and
+  // Handshake: the machine's settings for talking to us. Punches (AttLog),
   // new/changed users (EnrollUser, ChgUser: IDs and names, so we know which
-  // IDs are taken) — never fingerprint templates (EnrollFP, OpLog).
+  // IDs are taken) and the operation log (OpLog: "fingerprint enrolled for
+  // ID x" events) — not EnrollFP, which would upload fingerprint templates.
   text(
     res,
     [
@@ -97,7 +98,7 @@ router.get(['/cdata', '/cdata.aspx'], async (req, res) => {
       'Delay=30',
       'TransTimes=00:00;14:05',
       'TransInterval=1',
-      'TransFlag=TransData AttLog EnrollUser ChgUser',
+      'TransFlag=TransData AttLog OpLog EnrollUser ChgUser',
       'TimeZone=5.5',
       'Realtime=1',
       'Encrypt=None',
@@ -113,7 +114,10 @@ router.post(['/cdata', '/cdata.aspx'], async (req, res) => {
   if (device) {
     try {
       if (table === 'ATTLOG') await fp.recordPunches(device, fp.parseAttlog(body));
-      else await fp.rememberPins(device.sn, fp.parseUserPins(body));
+      else {
+        await fp.rememberPins(device.sn, fp.parseUserPins(body));
+        await fp.rememberFingers(device.sn, fp.parseFingerPins(body));
+      }
     } catch (e) {
       console.error('[iclock] cdata failed', e.message);
       // No "OK": the machine keeps the data and sends it again later.
@@ -157,6 +161,10 @@ router.post(['/devicecmd', '/devicecmd.aspx'], async (req, res) => {
         [id, device.sn, ret >= 0 ? 'done' : 'failed', `Return=${ret}`],
       );
       if (cmd && ret < 0 && cmd.kind === 'user' && device.cmd_style === 'v2') switchStyle = true;
+      // The machine has uploaded all its users (sent before this result).
+      if (cmd && ret >= 0 && cmd.kind === 'query_users') {
+        await db.query('update devices set users_reported_at = now() where sn = $1', [device.sn]);
+      }
     }
     if (switchStyle) {
       // This firmware does not know "DATA USER": use the newer command and try again.

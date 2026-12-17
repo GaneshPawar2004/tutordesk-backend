@@ -77,6 +77,31 @@ function parseUserPins(body) {
   return [...pins];
 }
 
+/**
+ * IDs that have a fingerprint, from a user upload: "FP PIN=12\tFID=6\t…Valid=1"
+ * (the template itself is never kept) or an enrol event "OPLOG 6\t<admin>\t<time>\t12…".
+ */
+function parseFingerPins(body) {
+  const pins = new Set();
+  for (const line of String(body || '').split('\n')) {
+    const fpm = /^\s*FP PIN=([0-9A-Za-z]{1,20})\t/.exec(line);
+    if (fpm && /\bValid=1\b/.test(line)) pins.add(fpm[1]);
+    const op = /^\s*OPLOG 6\t[^\t]*\t[^\t]*\t([0-9A-Za-z]{1,20})\b/.exec(line);
+    if (op) pins.add(op[1]);
+  }
+  return [...pins];
+}
+
+/** Remembers that [pins] on machine [sn] have a fingerprint. */
+async function rememberFingers(sn, pins) {
+  if (!pins.length) return;
+  await db.query(
+    `insert into device_users (sn, pin, has_finger) select $1, unnest($2::text[]), true
+     on conflict (sn, pin) do update set has_finger = true`,
+    [sn, pins],
+  );
+}
+
 /** Remembers that [pins] exist on machine [sn]. */
 async function rememberPins(sn, pins) {
   if (!pins.length) return;
@@ -336,10 +361,16 @@ async function assignMachineIds(t, instituteId) {
   return need.length;
 }
 
-/** Next free Machine ID for one new student (null if the institute has no machine). */
+/**
+ * Next free Machine ID for one new student; null if the institute has no
+ * machine that has reported its users yet (IDs are given when sending then).
+ */
 async function nextMachineId(instituteId, name, parentMobile) {
-  const hasDevice = await db.one('select 1 as x from devices where institute_id = $1 limit 1', [instituteId]);
-  if (!hasDevice) return null;
+  const ready = await db.one(
+    'select 1 as x from devices where institute_id = $1 and users_reported_at is not null limit 1',
+    [instituteId],
+  );
+  if (!ready) return null;
   const same = await db.one(
     `select machine_id from students where institute_id = $1 and machine_id is not null
        and lower(trim(name)) = lower(trim($2)) and parent_mobile = $3 limit 1`,
@@ -368,7 +399,9 @@ module.exports = {
   absentText,
   parseAttlog,
   parseUserPins,
+  parseFingerPins,
   rememberPins,
+  rememberFingers,
   recordPunches,
   runCutoffs,
   startCutoffTimer,

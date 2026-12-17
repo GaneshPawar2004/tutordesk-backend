@@ -29,6 +29,9 @@ http
         signal: AbortSignal.timeout(90000), // Render may need ~50 s to wake up
       });
       const text = await r.text();
+      // The machine sets its clock from the Date header: pass the backend's on.
+      const date = r.headers.get('date');
+      if (date) res.setHeader('Date', date);
       res.writeHead(r.status, { 'content-type': 'text/plain' });
       res.end(text);
       console.log(`${new Date().toLocaleTimeString()} ${req.method} ${req.url} (${body.length} B) -> ${r.status} in ${Date.now() - started} ms`);

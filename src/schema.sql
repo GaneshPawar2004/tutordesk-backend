@@ -399,3 +399,6 @@ where u.sn = e.sn and u.pin = e.pin and not u.has_finger;
 alter table classes add column if not exists out_time text;
 alter table attendance_records add column if not exists out_at text; -- HH:MM of the leaving punch
 alter table institutes add column if not exists exit_sms boolean not null default false;
+-- Teacher attendance: staff (and the owner) get a Machine ID too (from 9001).
+alter table users add column if not exists machine_id integer;
+create unique index if not exists users_machine_id_idx on users (institute_id, machine_id) where machine_id is not null;

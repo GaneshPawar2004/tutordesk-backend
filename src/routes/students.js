@@ -65,6 +65,11 @@ async function assertMachineIdFree(instituteId, machineId, name, exceptId) {
     [instituteId, machineId, exceptId ?? null, name],
   );
   if (clash) throw conflict(`Machine ID ${machineId} is already given to ${clash.name}`, 'DUPLICATE_MACHINE_ID');
+  const teacher = await db.one('select name from users where institute_id = $1 and machine_id = $2 limit 1', [
+    instituteId,
+    machineId,
+  ]);
+  if (teacher) throw conflict(`Machine ID ${machineId} is given to ${teacher.name}`, 'DUPLICATE_MACHINE_ID');
 }
 
 // ---- Class-scoped ----------------------------------------------------------

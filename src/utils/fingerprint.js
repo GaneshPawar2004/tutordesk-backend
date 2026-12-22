@@ -423,6 +423,11 @@ async function assignMachineIds(t, instituteId) {
   const need = all.filter((st) => !st.machine_id);
   if (!need.length) return 0;
   const taken = new Set(all.filter((st) => st.machine_id).map((st) => st.machine_id));
+  for (const u of await t.query('select machine_id from users where institute_id = $1 and machine_id is not null', [
+    instituteId,
+  ])) {
+    taken.add(u.machine_id);
+  }
   for (const r of await t.query(
     `select pin from device_users u join devices d on d.sn = u.sn where d.institute_id = $1`,
     [instituteId],
@@ -465,6 +470,7 @@ async function nextMachineId(instituteId, name, parentMobile) {
     (
       await db.query(
         `select machine_id as n from students where institute_id = $1 and machine_id is not null
+         union select machine_id from users where institute_id = $1 and machine_id is not null
          union select pin::int from device_users u join devices d on d.sn = u.sn
            where d.institute_id = $1 and u.pin ~ '^[0-9]{1,9}$'`,
         [instituteId],
@@ -476,7 +482,44 @@ async function nextMachineId(instituteId, name, parentMobile) {
   return next;
 }
 
+// ---- Teachers ----------------------------------------------------------------
+/** Teachers' Machine IDs start here, away from students' (1, 2, 3, …). */
+const STAFF_ID_START = 9001;
+
+/**
+ * Gives a Machine ID (9001, 9002, …) to every active user (owner and staff)
+ * of the institute without one, skipping IDs used by students, users or known
+ * on its machines. Inside a transaction. Returns how many got one.
+ */
+async function assignStaffIds(t, instituteId) {
+  const need = await t.query(
+    'select id from users where institute_id = $1 and active and machine_id is null order by created_at',
+    [instituteId],
+  );
+  if (!need.length) return 0;
+  const taken = new Set(
+    (
+      await t.query(
+        `select machine_id as n from students where institute_id = $1 and machine_id is not null
+         union select machine_id from users where institute_id = $1 and machine_id is not null
+         union select pin::int from device_users u join devices d on d.sn = u.sn
+           where d.institute_id = $1 and u.pin ~ '^[0-9]{1,9}$'`,
+        [instituteId],
+      )
+    ).map((r) => r.n),
+  );
+  let next = STAFF_ID_START;
+  for (const u of need) {
+    while (taken.has(next)) next += 1;
+    taken.add(next);
+    await t.query('update users set machine_id = $2 where id = $1', [u.id, next]);
+  }
+  return need.length;
+}
+
 module.exports = {
+  assignStaffIds,
+  STAFF_ID_START,
   nowIST,
   time12,
   absentKey,

@@ -53,6 +53,7 @@ function createApp() {
   api.use('/', require('./routes/sms'));
   api.use('/users', requireOwner, require('./routes/users'));
   api.use('/devices', requireOwner, require('./routes/devices'));
+  api.use('/staff-attendance', requireOwner, require('./routes/staffAttendance'));
 
   app.use('/api/v1', api);
   app.use(notFoundHandler);

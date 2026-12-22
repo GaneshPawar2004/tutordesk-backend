@@ -377,12 +377,8 @@ alter table device_users add column if not exists has_finger boolean not null de
 alter table device_users add column if not exists kaksha boolean not null default false;
 -- When the machine first reported all its users (Kaksha gives IDs only after this).
 alter table devices add column if not exists users_reported_at timestamptz;
--- Fingerprints the machine reported before has_finger existed (setup log).
-insert into device_users (sn, pin, has_finger)
-select distinct l.sn, m[1], true from device_log l
-  cross join lateral regexp_matches(l.body, 'FP PIN=([0-9]+)\tFID=[0-9]+\t[^\n]*Valid=1', 'g') m
-  join devices d on d.sn = l.sn
-on conflict (sn, pin) do update set has_finger = true;
+-- (A one-time backfill of has_finger from the setup log used to run here. It
+-- inserted rows, so it brought back users deleted from the machine; removed.)
 update devices d set users_reported_at = c.done_at from device_commands c
 where c.sn = d.sn and c.kind = 'query_users' and c.status = 'done' and d.users_reported_at is null;
 -- Commands can also delete a user from the machine (old users from another app).
@@ -391,9 +387,10 @@ alter table device_commands add constraint device_commands_kind_check
   check (kind in ('user', 'query_users', 'delete'));
 -- Enrol events in the form "OPLOG 6\t<ID>\t<time>\t0…" (eSSL X2008) were read as ID 0.
 delete from device_users where pin = '0';
-insert into device_users (sn, pin, has_finger)
-select distinct l.sn, m[1], true from device_log l
-  cross join lateral regexp_matches(l.body, 'OPLOG 6\t([0-9]+)\t[^\t]*\t0(\t|\n|$)', 'g') m
-  join devices d on d.sn = l.sn
-where m[1] <> '0'
-on conflict (sn, pin) do update set has_finger = true;
+-- Only marks users still known (never re-adds one deleted from the machine).
+update device_users u set has_finger = true
+from (
+  select distinct l.sn, m[1] as pin from device_log l
+    cross join lateral regexp_matches(l.body, 'OPLOG 6\t([0-9]+)\t[^\t]*\t0(\t|\n|$)', 'g') m
+) e
+where u.sn = e.sn and u.pin = e.pin and not u.has_finger;

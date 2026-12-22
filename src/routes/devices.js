@@ -36,7 +36,7 @@ async function deviceOf(instituteId, sn) {
 async function overview(instituteId) {
   const { date } = fp.nowIST();
   const [inst, devices, counts, students, unknown, last, waitingMachines] = await Promise.all([
-    db.one('select attendance_sms from institutes where id = $1', [instituteId]),
+    db.one('select attendance_sms, exit_sms from institutes where id = $1', [instituteId]),
     db.query(
       `select d.*, d.last_seen_at > now() - interval '${ONLINE_MINUTES} minutes' as online,
          (select count(*)::int from device_users u where u.sn = d.sn) as known_ids,
@@ -83,6 +83,8 @@ async function overview(instituteId) {
   ]);
   return {
     attendanceSms: inst.attendance_sms,
+    // SMS to parents when the child punches out.
+    exitSms: inst.exit_sms,
     devices: devices.map((d) => ({
       sn: d.sn,
       online: Boolean(d.online),
@@ -154,9 +156,19 @@ router.delete('/:sn', async (req, res) => {
 
 router.patch(
   '/settings',
-  validate(s.z.object({ attendanceSms: s.z.enum(['off', 'absent', 'present', 'both']) })),
+  validate(
+    s.z.object({
+      attendanceSms: s.z.enum(['off', 'absent', 'present', 'both']).optional(),
+      exitSms: s.z.boolean().optional(),
+    }),
+  ),
   async (req, res) => {
-    await db.query('update institutes set attendance_sms = $2 where id = $1', [req.instituteId, req.body.attendanceSms]);
+    if (req.body.attendanceSms) {
+      await db.query('update institutes set attendance_sms = $2 where id = $1', [req.instituteId, req.body.attendanceSms]);
+    }
+    if (typeof req.body.exitSms === 'boolean') {
+      await db.query('update institutes set exit_sms = $2 where id = $1', [req.instituteId, req.body.exitSms]);
+    }
     res.json(await overview(req.instituteId));
   },
 );

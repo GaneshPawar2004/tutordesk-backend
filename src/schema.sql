@@ -394,3 +394,8 @@ from (
     cross join lateral regexp_matches(l.body, 'OPLOG 6\t([0-9]+)\t[^\t]*\t0(\t|\n|$)', 'g') m
 ) e
 where u.sn = e.sn and u.pin = e.pin and not u.has_finger;
+-- In/out: punches from a class's out time on count as leaving (first one), and
+-- the owner can have parents told when their child leaves.
+alter table classes add column if not exists out_time text;
+alter table attendance_records add column if not exists out_at text; -- HH:MM of the leaving punch
+alter table institutes add column if not exists exit_sms boolean not null default false;

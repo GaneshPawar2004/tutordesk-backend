@@ -8,6 +8,11 @@
  *    marked absent ("auto") — but only if someone of that class punched that
  *    day, so holidays and days the class does not meet stay untouched.
  *  - A punch after the cutoff turns an auto-absent into present (late).
+ *  - In/out: if a class has an out time, the first punch from that time on is
+ *    the child leaving (out_at); earlier punches are arriving. Optional parent
+ *    SMS on leaving (institutes.exit_sms).
+ *  - A child in several classes with times (e.g. morning and evening): each
+ *    punch goes to the class it is nearest to in time.
  *  - Parent SMS (institutes.attendance_sms) go to the Pending SMS queue; the
  *    app sends them from the teacher's SIM.
  */
@@ -43,9 +48,14 @@ function time12(hhmm) {
 const absentKey = (classId, date) => `absent:${classId}:${date}`;
 const presentKey = (date) => `present:${date}`;
 
+const exitKey = (date) => `out:${date}`;
+
 const absentText = (name, className, date) => `Dear Parent, ${name} (${className}) was absent on ${dmy(date)}.`;
 const presentText = (name, className, date, hhmm) =>
   `Dear Parent, ${name} (${className}) reached at ${time12(hhmm)} on ${dmy(date)}.`;
+
+const exitText = (name, className, date, hhmm) =>
+  `Dear Parent, ${name} (${className}) left at ${time12(hhmm)} on ${dmy(date)}.`;
 
 const sendsAbsent = (mode) => mode === 'absent' || mode === 'both';
 const sendsPresent = (mode) => mode === 'present' || mode === 'both';
@@ -128,6 +138,70 @@ async function attendanceDoc(t, instituteId, classId, date) {
   return made ? made.id : (await t.one('select id from attendance where class_id = $1 and date = $2', [classId, date])).id;
 }
 
+const minutes = (hhmm) => Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5));
+
+/**
+ * The student rows (one per class, same Machine ID) a punch at [hhmm] belongs
+ * to. Classes with a cutoff or out time are told apart by time: the day is
+ * split halfway between one class's end and the next class's start, and the
+ * punch goes to the class whose part it falls in. Classes without times get
+ * every punch (as before).
+ */
+function classesForPunch(students, hhmm) {
+  const timed = students.filter((st) => st.cutoff_time || st.out_time);
+  const untimed = students.filter((st) => !st.cutoff_time && !st.out_time);
+  const groups = new Map();
+  for (const st of timed) {
+    const start = minutes(st.cutoff_time || st.out_time);
+    const end = minutes(st.out_time || st.cutoff_time);
+    const key = `${start}|${end}`;
+    if (!groups.has(key)) groups.set(key, { start, end, rows: [] });
+    groups.get(key).rows.push(st);
+  }
+  const sorted = [...groups.values()].sort((a, b) => a.start - b.start || a.end - b.end);
+  if (sorted.length <= 1) return students;
+  const t = minutes(hhmm);
+  let pick = sorted[sorted.length - 1];
+  for (let i = 0; i < sorted.length - 1; i++) {
+    if (t < (Math.max(sorted[i].start, sorted[i].end) + sorted[i + 1].start) / 2) {
+      pick = sorted[i];
+      break;
+    }
+  }
+  return [...pick.rows, ...untimed];
+}
+
+/** Dismisses a child's waiting absence SMS of a class/day (they came after all). Inside a transaction. */
+async function dismissAbsentSms(t, instituteId, classId, date, studentId) {
+  await t.query(
+    `update sms_messages m set status = 'dismissed', claimed_by = null, claimed_until = null
+     from sms_batches b
+     where b.id = m.batch_id and b.institute_id = $1 and b.dedupe_key = $2
+       and m.status in ('pending', 'failed') and m.student_id = $3`,
+    [instituteId, absentKey(classId, date), studentId],
+  );
+}
+
+/** Queues one parent SMS (present or leaving) for the first child in [rows] with a phone. */
+async function queuePunchSms(instituteId, rows, { kind, title, key, text }) {
+  const st = rows.find((x) => x.phone);
+  if (!st) return;
+  await db.tx(async (t) => {
+    const batch = await findOrCreateBatch(t, { instituteId, classId: null, kind, title, key, userId: null });
+    // Leaving: once per class row (morning and evening are two messages); present: once per child.
+    const already =
+      kind === 'out'
+        ? await t.one('select 1 as x from sms_messages where batch_id = $1 and student_id = $2', [batch.id, st.id])
+        : await t.one('select 1 as x from sms_messages where batch_id = $1 and phone = $2 and lower(name) = lower($3)', [
+            batch.id,
+            st.phone,
+            st.name,
+          ]);
+    if (already) return;
+    await addMessages(t, batch.id, [{ student: st.id, name: st.name, phone: st.phone, body: text(st) }]);
+  });
+}
+
 /**
  * Applies one new punch. [live]: the punch is from today (stale punches
  * uploaded later still mark attendance, but send no "reached" SMS).
@@ -135,84 +209,89 @@ async function attendanceDoc(t, instituteId, classId, date) {
 async function applyPunch(instituteId, { pin, date, time }, live) {
   const machineId = Number(pin);
   if (!Number.isInteger(machineId) || machineId <= 0 || machineId > 2147483647) return;
-  const students = await db.query(
-    `select st.id, st.name, st.class_id, ${phoneSql} as phone, c.name as class_name
+  const all = await db.query(
+    `select st.id, st.name, st.class_id, ${phoneSql} as phone, c.name as class_name, c.cutoff_time, c.out_time
      from students st join classes c on c.id = st.class_id
      where st.institute_id = $1 and st.machine_id = $2 and not st.disabled
      order by st.created_at`,
     [instituteId, machineId],
   );
-  if (!students.length) return;
+  if (!all.length) return;
   const hhmm = time.slice(0, 5);
+  const students = classesForPunch(all, hhmm);
 
-  const nowPresent = await db.tx(async (t) => {
-    const marked = [];
+  const { arrived, left } = await db.tx(async (t) => {
+    const arrived = [];
+    const left = [];
     for (const st of students) {
+      const leaving = Boolean(st.out_time && hhmm >= st.out_time);
       const docId = await attendanceDoc(t, instituteId, st.class_id, date);
       const rec = await t.one(
-        `select status, source, punched_at from attendance_records
+        `select status, source, punched_at, out_at from attendance_records
          where attendance_id = $1 and student_id = $2 for update`,
         [docId, st.id],
       );
+      const inTime = leaving ? null : hhmm;
+      const outTime = leaving ? hhmm : null;
       if (!rec) {
         await t.query(
-          `insert into attendance_records (attendance_id, student_id, position, status, source, punched_at)
+          `insert into attendance_records (attendance_id, student_id, position, status, source, punched_at, out_at)
            values ($1, $2, (select coalesce(max(position) + 1, 0) from attendance_records where attendance_id = $1),
-             'present', 'machine', $3)
+             'present', 'machine', $3, $4)
            on conflict (attendance_id, student_id) do nothing`,
-          [docId, st.id, hhmm],
+          [docId, st.id, inTime, outTime],
         );
-        marked.push(st);
+        // A child whose only punch is the leaving one was there too, but no "reached" SMS.
+        (leaving ? left : arrived).push(st);
       } else if (rec.source === 'auto' && rec.status === 'absent') {
         // Came after the cutoff: present (late); the absence SMS is no longer needed.
         await t.query(
-          `update attendance_records set status = 'present', source = 'machine', punched_at = $3
+          `update attendance_records set status = 'present', source = 'machine', punched_at = $3, out_at = $4
            where attendance_id = $1 and student_id = $2`,
-          [docId, st.id, hhmm],
+          [docId, st.id, inTime, outTime],
         );
-        await t.query(
-          `update sms_messages m set status = 'dismissed', claimed_by = null, claimed_until = null
-           from sms_batches b
-           where b.id = m.batch_id and b.institute_id = $1 and b.dedupe_key = $2
-             and m.status in ('pending', 'failed') and m.student_id = $3`,
-          [instituteId, absentKey(st.class_id, date), st.id],
-        );
-        marked.push(st);
+        await dismissAbsentSms(t, instituteId, st.class_id, date, st.id);
+        (leaving ? left : arrived).push(st);
+      } else if (leaving) {
+        if (!rec.out_at) {
+          await t.query('update attendance_records set out_at = $3 where attendance_id = $1 and student_id = $2', [
+            docId,
+            st.id,
+            hhmm,
+          ]);
+          // No "left" SMS for a child the teacher marked absent.
+          if (rec.status !== 'absent') left.push(st);
+        }
       } else if (!rec.punched_at) {
-        // Teacher already marked them: keep the mark, just note the punch time.
+        // Teacher already marked them (or only a leaving punch so far): note the arrival time.
         await t.query(
           'update attendance_records set punched_at = $3 where attendance_id = $1 and student_id = $2',
           [docId, st.id, hhmm],
         );
       }
     }
-    return marked;
+    return { arrived, left };
   });
 
-  if (!live || !nowPresent.length) return;
-  const { attendance_sms: mode } = await db.one('select attendance_sms from institutes where id = $1', [instituteId]);
-  if (!sendsPresent(mode)) return;
-  // One message per child, even when they are in several classes.
-  const st = nowPresent.find((x) => x.phone);
-  if (!st) return;
-  await db.tx(async (t) => {
-    const batch = await findOrCreateBatch(t, {
-      instituteId,
-      classId: null,
+  if (!live || (!arrived.length && !left.length)) return;
+  const inst = await db.one('select attendance_sms, exit_sms from institutes where id = $1', [instituteId]);
+  // One message per child per punch, even when they are in several classes.
+  if (arrived.length && sendsPresent(inst.attendance_sms)) {
+    await queuePunchSms(instituteId, arrived, {
       kind: 'present',
       title: `Present on ${dmy(date)} (fingerprint)`,
       key: presentKey(date),
-      userId: null,
+      text: (st) => presentText(st.name, st.class_name, date, hhmm),
     });
-    const already = await t.one(
-      'select 1 as x from sms_messages where batch_id = $1 and phone = $2 and lower(name) = lower($3)',
-      [batch.id, st.phone, st.name],
-    );
-    if (already) return;
-    await addMessages(t, batch.id, [
-      { student: st.id, name: st.name, phone: st.phone, body: presentText(st.name, st.class_name, date, hhmm) },
-    ]);
-  });
+  }
+  if (left.length && inst.exit_sms) {
+    await queuePunchSms(instituteId, left, {
+      kind: 'out',
+      title: `Left on ${dmy(date)} (fingerprint)`,
+      key: exitKey(date),
+      text: (st) => exitText(st.name, st.class_name, date, hhmm),
+    });
+  }
 }
 
 /** Stores new punches of a linked machine and marks attendance. Returns how many were new. */
@@ -247,7 +326,7 @@ async function closeClass(c, date) {
     const doc = await t.one('select * from attendance where class_id = $1 and date = $2 for update', [c.id, date]);
     if (!doc || doc.cutoff_done) return null;
     const punched = await t.one(
-      'select 1 as x from attendance_records where attendance_id = $1 and punched_at is not null limit 1',
+      'select 1 as x from attendance_records where attendance_id = $1 and (punched_at is not null or out_at is not null) limit 1',
       [doc.id],
     );
     if (!punched) return null;
@@ -402,6 +481,8 @@ module.exports = {
   time12,
   absentKey,
   absentText,
+  exitText,
+  classesForPunch,
   parseAttlog,
   parseUserPins,
   parseFingerPins,

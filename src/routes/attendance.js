@@ -22,7 +22,8 @@ const countOf = (records) => {
  * when, its version (send it back when saving), each student's absence-SMS
  * status, and the history of changes made after the first save.
  * Fingerprint attendance: each record's source (manual | machine | auto =
- * absent at the cutoff), punch time and whether it was after the cutoff.
+ * absent at the cutoff), punch time, whether it was after the cutoff, and the
+ * leaving punch (from the class's out time on).
  */
 async function loadDay(c, date) {
   const [doc, students, sms] = await Promise.all([
@@ -33,7 +34,7 @@ async function loadDay(c, date) {
       [c.id, date],
     ),
     db.query(
-      `select st.id, st.name, r.status, r.note, r.source, r.punched_at from students st
+      `select st.id, st.name, r.status, r.note, r.source, r.punched_at, r.out_at from students st
        left join attendance a on a.class_id = st.class_id and a.date = $2
        left join attendance_records r on r.attendance_id = a.id and r.student_id = st.id
        where st.class_id = $1 and not st.disabled
@@ -60,6 +61,8 @@ async function loadDay(c, date) {
     source: st.status ? st.source : null,
     punchedAt: st.punched_at ?? null,
     late: Boolean(st.punched_at && c.cutoff_time && st.punched_at > c.cutoff_time),
+    // Fingerprint: leaving punch (HH:MM), from the class's out time on.
+    outAt: st.out_at ?? null,
   }));
   const changes = doc
     ? await db.query(
@@ -78,6 +81,7 @@ async function loadDay(c, date) {
     // Days only the fingerprint machine has marked have no teacher yet.
     savedBy: doc ? (doc.marked_by_name ?? (doc.marked_by ? null : 'Fingerprint machine')) : null,
     cutoffTime: c.cutoff_time ?? null,
+    outTime: c.out_time ?? null,
     savedAt: doc?.updated_at ?? null,
     records,
     counts: countOf(records),

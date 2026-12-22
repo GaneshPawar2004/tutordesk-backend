@@ -314,4 +314,86 @@ describe('fingerprint attendance', () => {
     assert.equal((await db.query("select 1 from device_users where sn = $1 and pin = '8'", [SN])).length, 0);
     assert.equal((await poll()).text, 'OK');
   });
+
+  it('records arriving and leaving by each class’s out time, and tells parents if asked', async () => {
+    const db = require('../src/db');
+    const mk = async (name, cutoffTime, outTime) =>
+      (await api().post('/api/v1/classes').set(h).send({ name, cutoffTime, outTime }).expect(201)).body.class;
+    const morning = await mk('Morning batch', '08:00', '10:00');
+    const evening = await mk('Evening batch', '17:00', '19:00');
+    assert.equal(morning.outTime, '10:00');
+    const add = async (c) =>
+      (
+        await api()
+          .post(`/api/v1/classes/${c.id}/students`)
+          .set(h)
+          .send({ name: 'Kiran', parentMobile: '9811111111' })
+          .expect(201)
+      ).body.student;
+    const km = await add(morning);
+    const ke = await add(evening);
+    assert.equal(km.machineId, ke.machineId); // one child, one finger
+    await api().patch('/api/v1/devices/settings').set(h).send({ exitSms: true }).expect(200);
+    assert.equal((await api().get('/api/v1/devices').set(h).expect(200)).body.exitSms, true);
+
+    const id = String(km.machineId);
+    const day = async (c) =>
+      (await api().get(`/api/v1/classes/${c.id}/attendance?date=${TODAY}`).set(h).expect(200)).body;
+    const rec = async (c, st) => (await day(c)).records.find((r) => r.student === st.id);
+
+    await punch([[id, TODAY, '07:55:10']]);
+    await punch([[id, TODAY, '07:56:00']]); // a second arriving punch changes nothing
+    let r = await rec(morning, km);
+    assert.equal(r.status, 'present');
+    assert.equal(r.punchedAt, '07:55');
+    assert.equal(r.outAt, null);
+    assert.equal((await rec(evening, ke)).saved, false); // morning punch is not the evening class
+
+    await punch([[id, TODAY, '10:02:00']]);
+    await punch([[id, TODAY, '10:04:00']]); // first leaving punch counts
+    r = await rec(morning, km);
+    assert.equal(r.outAt, '10:02');
+    assert.equal((await day(morning)).outTime, '10:00');
+    assert.equal((await rec(evening, ke)).saved, false);
+
+    await punch([[id, TODAY, '16:50:00']]);
+    await punch([[id, TODAY, '19:05:00']]);
+    r = await rec(evening, ke);
+    assert.equal(r.punchedAt, '16:50');
+    assert.equal(r.outAt, '19:05');
+    assert.equal((await rec(morning, km)).outAt, '10:02');
+
+    const sms = await db.query(
+      `select m.body from sms_messages m join sms_batches b on b.id = m.batch_id
+       where b.dedupe_key = $1 order by m.body`,
+      [`out:${TODAY}`],
+    );
+    assert.equal(sms.length, 2);
+    assert.match(sms[0].body, /Kiran \(Evening batch\) left at 7:05 pm/);
+    assert.match(sms[1].body, /Kiran \(Morning batch\) left at 10:02 am/);
+
+    // A teacher's later save keeps the punch times.
+    const d = await day(evening);
+    await api()
+      .put(`/api/v1/classes/${evening.id}/attendance`)
+      .set(h)
+      .send({ date: TODAY, version: d.version, records: d.records.map((x) => ({ student: x.student, status: x.status })) })
+      .expect(200);
+    assert.equal((await rec(evening, ke)).outAt, '19:05');
+  });
+
+  it('sends every punch to classes without times', () => {
+    const rows = [
+      { id: 'a', cutoff_time: null, out_time: null },
+      { id: 'b', cutoff_time: null, out_time: null },
+    ];
+    assert.deepEqual(fp.classesForPunch(rows, '09:00').map((x) => x.id), ['a', 'b']);
+    const timed = [
+      { id: 'm', cutoff_time: '08:00', out_time: '10:00' },
+      { id: 'e', cutoff_time: '17:00', out_time: null },
+      { id: 'x', cutoff_time: null, out_time: null },
+    ];
+    assert.deepEqual(fp.classesForPunch(timed, '13:29').map((x) => x.id), ['m', 'x']);
+    assert.deepEqual(fp.classesForPunch(timed, '13:31').map((x) => x.id), ['e', 'x']);
+  });
 });

@@ -164,6 +164,17 @@ describe('fingerprint attendance', () => {
       .expect(200);
     const res = (await api().get('/api/v1/devices').set(h).expect(200)).body;
     assert.equal(res.studentsWithFinger, 2); // Rahul in both classes
+
+    const students = (await api().get('/api/v1/devices/students').set(h).expect(200)).body.students;
+    const priyaId = students.find((x) => x.name === 'Priya').machineId;
+    // eSSL X2008 form: the enrolled ID comes first, then 0 ("OPLOG 6\t3\t…\t0").
+    await api()
+      .post(`/iclock/cdata.aspx?SN=${SN}&table=OPERLOG&OpStamp=9999`)
+      .set('Content-Type', 'text/plain')
+      .send(`OPLOG 36\t${priyaId}\t${TODAY} 10:01:00\t0\t0\t0\t0\nOPLOG 6\t${priyaId}\t${TODAY} 10:01:01\t0\t0\t0\t0\n`)
+      .expect(200);
+    const after = (await api().get('/api/v1/devices').set(h).expect(200)).body;
+    assert.equal(after.studentsWithFinger, 3);
   });
 
   it('marks a punch present in every class of the student, one SMS per child', async () => {
@@ -289,5 +300,18 @@ describe('fingerprint attendance', () => {
     const sam = (await api().post(`/api/v1/classes/${class8.id}/students`).set(h).send({ name: 'Sam' }).expect(201))
       .body.student;
     assert.equal(sam.machineId, 9); // 8 is on the machine already
+  });
+
+  it('deletes an old user from the machine, trying the other command form once', async () => {
+    const db = require('../src/db');
+    await db.query("insert into device_commands (sn, kind, pin) values ($1, 'delete', '8')", [SN]);
+    let res = await poll();
+    assert.match(res.text, /^C:\d+:DATA DELETE USERINFO PIN=8$/m); // machine uses the v3 form now
+    await reply(commandIds(res.text)[0], -1002);
+    res = await poll();
+    assert.match(res.text, /^C:\d+:DATA DEL_USER PIN=8$/m);
+    await reply(commandIds(res.text)[0], 0);
+    assert.equal((await db.query("select 1 from device_users where sn = $1 and pin = '8'", [SN])).length, 0);
+    assert.equal((await poll()).text, 'OK');
   });
 });

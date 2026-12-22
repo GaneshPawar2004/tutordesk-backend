@@ -84,6 +84,12 @@ async function seen(sn, info) {
 /** A queued command as this machine's firmware expects it. */
 function render(cmd, style) {
   if (cmd.kind === 'query_users') return 'DATA QUERY USERINFO';
+  // Delete a user (and its fingerprints). name = 'alt' after the first form failed.
+  if (cmd.kind === 'delete') {
+    return (style === 'v3') !== (cmd.name === 'alt')
+      ? `DATA DELETE USERINFO PIN=${cmd.pin}`
+      : `DATA DEL_USER PIN=${cmd.pin}`;
+  }
   // Names: no tabs/newlines; the machine shows at most ~24 characters.
   const name = cmd.name.replace(/[\t\r\n]/g, ' ').slice(0, 24);
   return style === 'v3'
@@ -174,6 +180,17 @@ router.post(['/devicecmd', '/devicecmd.aspx'], async (req, res) => {
         [id, device.sn, ret >= 0 ? 'done' : 'failed', `Return=${ret}`],
       );
       if (cmd && ret < 0 && cmd.kind === 'user' && device.cmd_style === 'v2') switchStyle = true;
+      if (cmd && cmd.kind === 'delete') {
+        if (ret >= 0) {
+          await db.query('delete from device_users where sn = $1 and pin = $2', [device.sn, cmd.pin]);
+        } else if (cmd.name !== 'alt') {
+          // Try the other command form once.
+          await db.query(
+            "update device_commands set status = 'pending', sent_at = null, name = 'alt' where id = $1",
+            [cmd.id],
+          );
+        }
+      }
       // The machine has uploaded all its users (sent before this result).
       if (cmd && ret >= 0 && cmd.kind === 'query_users') {
         await db.query('update devices set users_reported_at = now() where sn = $1', [device.sn]);

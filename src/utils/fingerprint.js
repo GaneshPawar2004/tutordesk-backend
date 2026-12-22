@@ -86,8 +86,13 @@ function parseFingerPins(body) {
   for (const line of String(body || '').split('\n')) {
     const fpm = /^\s*FP PIN=([0-9A-Za-z]{1,20})\t/.exec(line);
     if (fpm && /\bValid=1\b/.test(line)) pins.add(fpm[1]);
-    const op = /^\s*OPLOG 6\t[^\t]*\t[^\t]*\t([0-9A-Za-z]{1,20})\b/.exec(line);
-    if (op) pins.add(op[1]);
+    // "OPLOG 6\t<a>\t<time>\t<b>…": the enrolled ID is <b> on some firmware and
+    // <a> (with <b> = 0) on others, e.g. the eSSL X2008 sends "OPLOG 6\t164\t…\t0".
+    const op = /^\s*OPLOG 6\t([0-9A-Za-z]{0,20})\t[^\t]*\t([0-9A-Za-z]{0,20})(?:\t|\s*$)/.exec(line);
+    if (op) {
+      const pin = op[2] && op[2] !== '0' ? op[2] : op[1];
+      if (pin && pin !== '0') pins.add(pin);
+    }
   }
   return [...pins];
 }

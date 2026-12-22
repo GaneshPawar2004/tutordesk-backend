@@ -385,3 +385,15 @@ select distinct l.sn, m[1], true from device_log l
 on conflict (sn, pin) do update set has_finger = true;
 update devices d set users_reported_at = c.done_at from device_commands c
 where c.sn = d.sn and c.kind = 'query_users' and c.status = 'done' and d.users_reported_at is null;
+-- Commands can also delete a user from the machine (old users from another app).
+alter table device_commands drop constraint if exists device_commands_kind_check;
+alter table device_commands add constraint device_commands_kind_check
+  check (kind in ('user', 'query_users', 'delete'));
+-- Enrol events in the form "OPLOG 6\t<ID>\t<time>\t0…" (eSSL X2008) were read as ID 0.
+delete from device_users where pin = '0';
+insert into device_users (sn, pin, has_finger)
+select distinct l.sn, m[1], true from device_log l
+  cross join lateral regexp_matches(l.body, 'OPLOG 6\t([0-9]+)\t[^\t]*\t0(\t|\n|$)', 'g') m
+  join devices d on d.sn = l.sn
+where m[1] <> '0'
+on conflict (sn, pin) do update set has_finger = true;

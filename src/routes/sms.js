@@ -5,7 +5,7 @@ const validate = require('../middleware/validate');
 const { canAccessFees } = require('../middleware/auth');
 const { findOwned, isId } = require('../utils/scope');
 const { ApiError, badRequest, forbidden, notFound } = require('../utils/errors');
-const { FEE_KINDS, findOrCreateBatch, addMessages, batchMessages, messageToPublic } = require('../utils/smsQueue');
+const { FEE_KINDS, sendableSql, findOrCreateBatch, addMessages, batchMessages, messageToPublic } = require('../utils/smsQueue');
 const s = require('../utils/schemas');
 
 /**
@@ -15,14 +15,14 @@ const s = require('../utils/schemas');
  * pending, so the admin or any staff member can send them from their phone.
  *
  * Claiming reserves messages for one phone for CLAIM_MINUTES so two people
- * never send the same SMS; unsent messages expire after PENDING_DAYS.
+ * never send the same SMS; unsent messages expire: day lists (absent, reached,
+ * left, birthday) at the end of their day, others after PENDING_DAYS.
  * Absence SMS lists are built from saved attendance (routes/attendance.js).
  * Fee reminders and receipts (FEE_KINDS) are only for users with fee access.
  */
 const router = express.Router();
 
 const CLAIM_MINUTES = 10;
-const PENDING_DAYS = 2;
 
 /** SQL condition: batch b is visible to this user (fee lists need fee access). */
 const visibleKinds = (user) => (canAccessFees(user) ? 'true' : `b.kind not in ('${FEE_KINDS.join("', '")}')`);
@@ -110,7 +110,7 @@ router.post('/sms/claim', validate(claimSchema), async (req, res) => {
          and ${visibleKinds(req.user)}
          and m2.status in ('pending', 'failed')
          and (m2.claimed_until is null or m2.claimed_until < now() or m2.claimed_by = $1)
-         and b.created_at > now() - interval '${PENDING_DAYS} days'
+         and ${sendableSql('b')}
          and ($3::uuid is null or m2.batch_id = $3)
          and ($4::uuid[] is null or m2.id = any($4::uuid[]))
        order by b.created_at, m2.position
@@ -192,7 +192,8 @@ router.get(
     const [batches, senders] = await Promise.all([
       db.query(
         `select b.*, u.name as created_by_name, c.name as class_name,
-           b.created_at > now() - interval '${PENDING_DAYS} days' as sendable,
+           ${sendableSql('b')} as sendable,
+           count(*) filter (where m.status = 'dismissed' and m.reason = 'expired')::int as expired_count,
            count(*)::int as total,
            count(*) filter (where m.status = 'sent')::int as sent,
            count(*) filter (where m.status = 'failed')::int as failed,
@@ -238,7 +239,8 @@ router.get(
         pending: b.pending,
         dismissed: b.dismissed,
         remaining: b.sendable ? b.pending + b.failed : 0,
-        expired: !b.sendable && b.pending + b.failed > 0,
+        // Unsent messages that can no longer be sent (day lists: after their day).
+        expired: b.expired_count > 0 || (!b.sendable && b.pending + b.failed > 0),
         senders: byBatch.get(b.id) || [],
       })),
     });

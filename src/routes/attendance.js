@@ -34,7 +34,11 @@ async function loadDay(c, date) {
       [c.id, date],
     ),
     db.query(
-      `select st.id, st.name, r.status, r.note, r.source, r.punched_at, r.out_at from students st
+      `select st.id, st.name, r.status, r.note, r.source, r.punched_at, r.out_at,
+         exists (select 1 from devices d where d.institute_id = st.institute_id) as has_machine,
+         exists (select 1 from device_users u join devices d on d.sn = u.sn
+           where d.institute_id = st.institute_id and u.has_finger and u.pin = st.machine_id::text) as has_finger
+       from students st
        left join attendance a on a.class_id = st.class_id and a.date = $2
        left join attendance_records r on r.attendance_id = a.id and r.student_id = st.id
        where st.class_id = $1 and not st.disabled
@@ -63,6 +67,8 @@ async function loadDay(c, date) {
     late: Boolean(st.punched_at && c.cutoff_time && st.punched_at > c.cutoff_time),
     // Fingerprint: leaving punch (HH:MM), from the class's out time on.
     outAt: st.out_at ?? null,
+    // Fingerprint machine linked but this student has no finger on it (never auto-absent).
+    noFinger: Boolean(st.has_machine && !st.has_finger),
   }));
   const changes = doc
     ? await db.query(

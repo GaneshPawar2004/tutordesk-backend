@@ -402,3 +402,13 @@ alter table institutes add column if not exists exit_sms boolean not null defaul
 -- Teacher attendance: staff (and the owner) get a Machine ID too (from 9001).
 alter table users add column if not exists machine_id integer;
 create unique index if not exists users_machine_id_idx on users (institute_id, machine_id) where machine_id is not null;
+-- Teachers without a Kaksha login (attendance only): name + Machine ID.
+create table if not exists machine_staff (
+  id uuid primary key default gen_random_uuid(),
+  institute_id uuid not null references institutes (id) on delete cascade,
+  name text not null,
+  machine_id integer,
+  active boolean not null default true,
+  created_at timestamptz not null default now()
+);
+create unique index if not exists machine_staff_machine_id_idx on machine_staff (institute_id, machine_id) where machine_id is not null;

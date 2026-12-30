@@ -6,6 +6,8 @@
  * adds only students not in it yet, so nobody is messaged twice.
  */
 
+const db = require('../db');
+
 /** Kinds whose messages contain fee amounts (need fee access). */
 const FEE_KINDS = ['fees', 'receipt'];
 
@@ -77,4 +79,41 @@ const messageToPublic = (m) => ({
 /** "2026-11-16" → "16-11-2026" (the app's date style). */
 const dmy = (iso) => iso.split('-').reverse().join('-');
 
-module.exports = { FEE_KINDS, findOrCreateBatch, addMessages, batchMessages, messageToPublic, dmy };
+/** Lists about one day (absent, reached, left, birthday): sendable only on the day they were made. */
+const DAY_KINDS = ['absent', 'present', 'out', 'birthday'];
+/** Other lists stay sendable this many days. */
+const PENDING_DAYS = 2;
+
+/** SQL: batch [b] can still be sent (India date for day lists). */
+const sendableSql = (b = 'b') =>
+  `(case when ${b}.kind in ('${DAY_KINDS.join("', '")}')
+     then (${b}.created_at at time zone 'Asia/Kolkata')::date = (now() at time zone 'Asia/Kolkata')::date
+     else ${b}.created_at > now() - interval '${PENDING_DAYS} days' end)`;
+
+/**
+ * Marks unsent messages of lists that can no longer be sent as expired
+ * (status dismissed, reason 'expired'): day lists after their day, others
+ * after PENDING_DAYS. Runs every minute. Returns how many.
+ */
+async function expireOldSms() {
+  const rows = await db.query(
+    `update sms_messages m set status = 'dismissed', reason = 'expired', claimed_by = null, claimed_until = null
+     from sms_batches b
+     where b.id = m.batch_id and m.status in ('pending', 'failed') and not ${sendableSql('b')}
+     returning m.id`,
+  );
+  return rows.length;
+}
+
+module.exports = {
+  FEE_KINDS,
+  DAY_KINDS,
+  PENDING_DAYS,
+  sendableSql,
+  expireOldSms,
+  findOrCreateBatch,
+  addMessages,
+  batchMessages,
+  messageToPublic,
+  dmy,
+};

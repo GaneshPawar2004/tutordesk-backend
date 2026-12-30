@@ -9,6 +9,10 @@
  *  GET   /staff-attendance?month=YYYY-MM   month report (+ today)
  *  POST  /staff-attendance/send            give IDs and send teachers to the machine
  *  PATCH /staff-attendance/:userId         change a teacher's Machine ID
+ *  POST  /staff-attendance/people          add a teacher without a Kaksha login
+ *  DELETE /staff-attendance/people/:id     remove such a teacher
+ *
+ * Teachers without a login (machine_staff) are listed and sent like the others.
  */
 const express = require('express');
 const db = require('../db');
@@ -69,12 +73,14 @@ async function report(instituteId, month) {
     instituteId,
   ]);
   const all = await db.query(
-    `select u.id, u.name, u.role, u.active, u.machine_id,
-       coalesce(du.has_finger, false) as has_finger, coalesce(du.kaksha, false) as on_machine
-     from users u
-     left join device_users du on du.sn = $2 and du.pin = u.machine_id::text
-     where u.institute_id = $1
-     order by u.role = 'owner' desc, u.created_at`,
+    `select p.*, coalesce(du.has_finger, false) as has_finger, coalesce(du.kaksha, false) as on_machine
+     from (
+       select id, name, role, active, machine_id, true as has_login, created_at from users where institute_id = $1
+       union all
+       select id, name, 'staff', active, machine_id, false, created_at from machine_staff where institute_id = $1
+     ) p
+     left join device_users du on du.sn = $2 and du.pin = p.machine_id::text
+     order by p.role = 'owner' desc, p.created_at`,
     [instituteId, device?.sn ?? ''],
   );
   const days = await daysOf(instituteId, all, from, to);
@@ -103,6 +109,8 @@ async function report(instituteId, month) {
         name: u.name,
         role: u.role,
         active: u.active,
+        // false: attendance only (no Kaksha login).
+        hasLogin: u.has_login,
         machineId: u.machine_id,
         onMachine: u.on_machine,
         hasFinger: u.has_finger,
@@ -136,7 +144,8 @@ router.post('/send', async (req, res) => {
   const queued = await db.tx(async (t) => {
     await fp.assignStaffIds(t, req.instituteId);
     const people = await t.query(
-      'select machine_id, name from users where institute_id = $1 and active and machine_id is not null',
+      `select machine_id, name from users where institute_id = $1 and active and machine_id is not null
+       union all select machine_id, name from machine_staff where institute_id = $1 and active and machine_id is not null`,
       [req.instituteId],
     );
     const sent = new Set(
@@ -171,26 +180,47 @@ router.patch(
   '/:userId',
   validate(s.z.object({ machineId: s.z.number().int().min(1).max(2147483647) })),
   async (req, res) => {
-    const u = await db.one('select * from users where id = $1 and institute_id = $2', [
-      req.params.userId,
-      req.instituteId,
-    ]);
+    const u =
+      (await db.one("select id, machine_id, 'users' as tbl from users where id = $1 and institute_id = $2", [
+        req.params.userId,
+        req.instituteId,
+      ])) ||
+      (await db.one("select id, machine_id, 'machine_staff' as tbl from machine_staff where id = $1 and institute_id = $2", [
+        req.params.userId,
+        req.instituteId,
+      ]));
     if (!u) throw notFound('Teacher');
     const id = req.body.machineId;
-    const student = await db.one('select name from students where institute_id = $1 and machine_id = $2 limit 1', [
-      req.instituteId,
-      id,
-    ]);
-    if (student) throw conflict(`Machine ID ${id} is given to student ${student.name}`, 'DUPLICATE_MACHINE_ID');
-    const other = await db.one('select name from users where institute_id = $1 and machine_id = $2 and id <> $3', [
-      req.instituteId,
-      id,
-      u.id,
-    ]);
-    if (other) throw conflict(`Machine ID ${id} is given to ${other.name}`, 'DUPLICATE_MACHINE_ID');
-    await db.query('update users set machine_id = $2 where id = $1', [u.id, id]);
+    const other = await fp.machineIdOwner(db, req.instituteId, id, { teacherId: u.id });
+    if (other) {
+      throw conflict(
+        `Machine ID ${id} is given to ${other.kind === 'student' ? 'student ' : ''}${other.name}`,
+        'DUPLICATE_MACHINE_ID',
+      );
+    }
+    await db.query(`update ${u.tbl} set machine_id = $2 where id = $1`, [u.id, id]);
     res.json(await report(req.instituteId, fp.nowIST().date.slice(0, 7)));
   },
 );
+
+/** Adds a teacher who has no Kaksha login (only their attendance is kept). */
+router.post('/people', validate(s.z.object({ name: s.z.string().trim().min(1).max(60) })), async (req, res) => {
+  await db.query('insert into machine_staff (institute_id, name) values ($1, $2)', [req.instituteId, req.body.name]);
+  res.status(201).json(await report(req.instituteId, fp.nowIST().date.slice(0, 7)));
+});
+
+/** Removes a teacher without a login (and their ID from the machine). Their past punches stay. */
+router.delete('/people/:id', async (req, res) => {
+  const p = await db.one('select * from machine_staff where id = $1 and institute_id = $2', [
+    req.params.id,
+    req.instituteId,
+  ]);
+  if (!p) throw notFound('Teacher');
+  await db.tx(async (t) => {
+    await t.query('delete from machine_staff where id = $1', [p.id]);
+    await fp.removeFromMachines(t, req.instituteId, [p.machine_id]);
+  });
+  res.json(await report(req.instituteId, fp.nowIST().date.slice(0, 7)));
+});
 
 module.exports = router;

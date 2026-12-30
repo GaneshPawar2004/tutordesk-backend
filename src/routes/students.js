@@ -7,7 +7,9 @@ const { requireOwner, canAccessFees } = require('../middleware/auth');
 const { findOwned } = require('../utils/scope');
 const { badRequest, conflict, forbidden, notFound } = require('../utils/errors');
 const s = require('../utils/schemas');
-const { nextMachineId } = require('../utils/fingerprint');
+const fp = require('../utils/fingerprint');
+
+const { nextMachineId } = fp;
 
 const router = express.Router();
 
@@ -65,10 +67,11 @@ async function assertMachineIdFree(instituteId, machineId, name, exceptId) {
     [instituteId, machineId, exceptId ?? null, name],
   );
   if (clash) throw conflict(`Machine ID ${machineId} is already given to ${clash.name}`, 'DUPLICATE_MACHINE_ID');
-  const teacher = await db.one('select name from users where institute_id = $1 and machine_id = $2 limit 1', [
-    instituteId,
-    machineId,
-  ]);
+  const teacher = await db.one(
+    `select name from users where institute_id = $1 and machine_id = $2
+     union all select name from machine_staff where institute_id = $1 and machine_id = $2 limit 1`,
+    [instituteId, machineId],
+  );
   if (teacher) throw conflict(`Machine ID ${machineId} is given to ${teacher.name}`, 'DUPLICATE_MACHINE_ID');
 }
 
@@ -222,7 +225,11 @@ async function repointPendingSms(st) {
 router.delete('/students/:id', requireOwner, async (req, res) => {
   const st = await findOwned('students', req.params.id, req.instituteId, 'Student');
   await stopPendingSms(st.id);
-  await db.query('delete from students where id = $1', [st.id]);
+  await db.tx(async (t) => {
+    await t.query('delete from students where id = $1', [st.id]);
+    // Off the fingerprint machine too, unless a copy in another class still has the ID.
+    await fp.removeFromMachines(t, req.instituteId, [st.machine_id]);
+  });
   res.status(204).end();
 });
 

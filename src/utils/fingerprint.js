@@ -6,7 +6,9 @@
  *  - A teacher's own mark always wins: a punch never changes it.
  *  - At a class's cutoff time, students of the class who have no mark are
  *    marked absent ("auto") — but only if someone of that class punched that
- *    day, so holidays and days the class does not meet stay untouched.
+ *    day, so holidays and days the class does not meet stay untouched, and
+ *    only students with a finger enrolled (the others cannot punch yet; their
+ *    teacher marks them).
  *  - A punch after the cutoff turns an auto-absent into present (late).
  *  - In/out: if a class has an out time, the first punch from that time on is
  *    the child leaving (out_at); earlier punches are arriving. Optional parent
@@ -17,7 +19,7 @@
  *    app sends them from the teacher's SIM.
  */
 const db = require('../db');
-const { findOrCreateBatch, addMessages, dmy } = require('./smsQueue');
+const { findOrCreateBatch, addMessages, dmy, expireOldSms } = require('./smsQueue');
 
 const IST = 'Asia/Kolkata';
 
@@ -296,7 +298,10 @@ async function applyPunch(instituteId, { pin, date, time }, live) {
 
 /** Stores new punches of a linked machine and marks attendance. Returns how many were new. */
 async function recordPunches(device, punches, today = nowIST().date) {
-  await rememberPins(device.sn, [...new Set(punches.map((p) => p.pin))]);
+  const pins = [...new Set(punches.map((p) => p.pin))];
+  await rememberPins(device.sn, pins);
+  // Someone punched with this ID, so it has a finger (or card) on the machine.
+  await rememberFingers(device.sn, pins);
   let fresh = 0;
   for (const p of punches) {
     const row = await db.one(
@@ -334,8 +339,12 @@ async function closeClass(c, date) {
       `select st.id, st.name, ${phoneSql} as phone from students st
        where st.class_id = $1 and not st.disabled
          and not exists (select 1 from attendance_records r where r.attendance_id = $2 and r.student_id = st.id)
+         and exists (
+           select 1 from device_users u join devices d on d.sn = u.sn
+           where d.institute_id = $3 and u.has_finger and u.pin = st.machine_id::text
+         )
        order by st.created_at`,
-      [c.id, doc.id],
+      [c.id, doc.id, c.institute_id],
     );
     if (missing.length) {
       const params = [doc.id];
@@ -400,15 +409,128 @@ async function runCutoffs(now = new Date()) {
   return marked;
 }
 
+/**
+ * Asks every machine for its user list once a day (who is on it, who has a
+ * finger), so "Finger enrolled" stays right. Returns how many were asked.
+ */
+async function queueDailyRefresh() {
+  const rows = await db.query(
+    `insert into device_commands (sn, kind)
+     select d.sn, 'query_users' from devices d
+     where d.last_seen_at > now() - interval '1 hour'
+       and not exists (
+         select 1 from device_commands c where c.sn = d.sn and c.kind = 'query_users'
+           and (c.status in ('pending', 'sent') or c.created_at > now() - interval '24 hours')
+       )
+     returning sn`,
+  );
+  return rows.length;
+}
+
+/**
+ * After a user list arrived ([sentAt] = when the machine was asked): IDs no
+ * longer on the machine are forgotten, and "has a finger" is set from the list.
+ * Skipped if the upload cannot be read (then nothing is forgotten).
+ */
+async function reconcileUsers(sn, sentAt) {
+  const logs = await db.query(
+    `select body from device_log where sn = $1 and at >= $2 and method = 'POST' and query not like '%ATTLOG%'`,
+    [sn, sentAt],
+  );
+  const users = new Set();
+  const fingers = new Set();
+  for (const l of logs) {
+    for (const p of parseUserPins(l.body)) users.add(p);
+    for (const p of parseFingerPins(l.body)) fingers.add(p);
+  }
+  if (!users.size) return;
+  // An incomplete upload must not make Kaksha forget (and later reuse) IDs still on the machine.
+  const dev = await db.one('select users_count from devices where sn = $1', [sn]);
+  if (dev?.users_count && users.size < dev.users_count) {
+    await rememberPins(sn, [...users]);
+    await rememberFingers(sn, [...fingers]);
+    return;
+  }
+  // Keep IDs Kaksha is still writing to the machine.
+  await db.query(
+    `delete from device_users u where u.sn = $1 and not (u.pin = any($2::text[]))
+       and not exists (select 1 from device_commands c where c.sn = u.sn and c.pin = u.pin
+                       and c.kind = 'user' and c.status in ('pending', 'sent'))`,
+    [sn, [...users]],
+  );
+  await rememberPins(sn, [...users]);
+  if (fingers.size) {
+    await db.query('update device_users set has_finger = (pin = any($2::text[])) where sn = $1', [sn, [...fingers]]);
+  }
+}
+
+/** Every minute: class cutoffs, expiring old SMS, the daily machine refresh. */
+async function runMinuteJobs(now = new Date()) {
+  await runCutoffs(now).catch((e) => console.error('[fingerprint] cutoffs', e.message));
+  await expireOldSms().catch((e) => console.error('[sms] expire', e.message));
+  await queueDailyRefresh().catch((e) => console.error('[fingerprint] refresh', e.message));
+}
+
 let timer = null;
-/** Starts the once-a-minute cutoff check (not in tests). */
+/** Starts the once-a-minute jobs (not in tests). */
 function startCutoffTimer() {
   if (timer) return;
-  timer = setInterval(() => runCutoffs().catch((e) => console.error('[fingerprint] cutoffs', e.message)), 60 * 1000);
+  timer = setInterval(() => runMinuteJobs(), 60 * 1000);
   timer.unref();
 }
 
 // ---- Machine IDs -------------------------------------------------------------
+/** Every Machine ID the institute uses: students, teachers (with or without login), IDs on its machines. */
+async function usedMachineIds(t, instituteId) {
+  const rows = await t.query(
+    `select machine_id as n from students where institute_id = $1 and machine_id is not null
+     union select machine_id from users where institute_id = $1 and machine_id is not null
+     union select machine_id from machine_staff where institute_id = $1 and machine_id is not null
+     union select pin::int from device_users u join devices d on d.sn = u.sn
+       where d.institute_id = $1 and u.pin ~ '^[0-9]{1,9}$'`,
+    [instituteId],
+  );
+  return new Set(rows.map((r) => r.n));
+}
+
+/** Who has Machine ID [id] in the institute (other than [except]): { name, kind } or null. */
+async function machineIdOwner(t, instituteId, id, except = {}) {
+  const row = await t.one(
+    `select name, 'student' as kind from students
+       where institute_id = $1 and machine_id = $2 and id is distinct from $3 and not disabled
+     union all select name, 'teacher' from users where institute_id = $1 and machine_id = $2 and id is distinct from $4
+     union all select name, 'teacher' from machine_staff where institute_id = $1 and machine_id = $2 and id is distinct from $4
+     limit 1`,
+    [instituteId, id, except.studentId ?? null, except.teacherId ?? null],
+  );
+  return row || null;
+}
+
+/**
+ * Deletes from the institute's machines the IDs in [pins] that nobody in
+ * Kaksha uses any more (e.g. a deleted student). Inside a transaction.
+ * Returns how many delete commands were queued.
+ */
+async function removeFromMachines(t, instituteId, pins) {
+  const list = [...new Set(pins.filter((p) => p != null).map(String))];
+  if (!list.length) return 0;
+  const free = [];
+  for (const pin of list) {
+    if (!(await machineIdOwner(t, instituteId, Number(pin)))) free.push(pin);
+  }
+  if (!free.length) return 0;
+  const rows = await t.query(
+    `insert into device_commands (sn, kind, pin)
+     select u.sn, 'delete', u.pin from device_users u join devices d on d.sn = u.sn
+     where d.institute_id = $1 and u.pin = any($2::text[])
+       and not exists (select 1 from device_commands c where c.sn = u.sn and c.pin = u.pin
+                       and c.kind = 'delete' and c.status in ('pending', 'sent'))
+     returning id`,
+    [instituteId, free],
+  );
+  return rows.length;
+}
+
 /**
  * Gives a Machine ID to every student of the institute without one, skipping
  * IDs already used by students or known to exist on its machines. A student
@@ -422,18 +544,7 @@ async function assignMachineIds(t, instituteId) {
   );
   const need = all.filter((st) => !st.machine_id);
   if (!need.length) return 0;
-  const taken = new Set(all.filter((st) => st.machine_id).map((st) => st.machine_id));
-  for (const u of await t.query('select machine_id from users where institute_id = $1 and machine_id is not null', [
-    instituteId,
-  ])) {
-    taken.add(u.machine_id);
-  }
-  for (const r of await t.query(
-    `select pin from device_users u join devices d on d.sn = u.sn where d.institute_id = $1`,
-    [instituteId],
-  )) {
-    if (/^\d+$/.test(r.pin)) taken.add(Number(r.pin));
-  }
+  const taken = await usedMachineIds(t, instituteId);
   const person = (st) => `${st.name.trim().toLowerCase()}|${st.parent_mobile}`;
   const idOf = new Map(all.filter((st) => st.machine_id).map((st) => [person(st), st.machine_id]));
   let next = 1;
@@ -466,17 +577,7 @@ async function nextMachineId(instituteId, name, parentMobile) {
     [instituteId, name, parentMobile || ''],
   );
   if (same) return same.machine_id;
-  const used = new Set(
-    (
-      await db.query(
-        `select machine_id as n from students where institute_id = $1 and machine_id is not null
-         union select machine_id from users where institute_id = $1 and machine_id is not null
-         union select pin::int from device_users u join devices d on d.sn = u.sn
-           where d.institute_id = $1 and u.pin ~ '^[0-9]{1,9}$'`,
-        [instituteId],
-      )
-    ).map((r) => r.n),
-  );
+  const used = await usedMachineIds(db, instituteId);
   let next = 1;
   while (used.has(next)) next += 1;
   return next;
@@ -492,32 +593,35 @@ const STAFF_ID_START = 9001;
  * on its machines. Inside a transaction. Returns how many got one.
  */
 async function assignStaffIds(t, instituteId) {
-  const need = await t.query(
-    'select id from users where institute_id = $1 and active and machine_id is null order by created_at',
-    [instituteId],
-  );
+  const need = [
+    ...(await t.query(
+      "select id, 'users' as tbl from users where institute_id = $1 and active and machine_id is null order by created_at",
+      [instituteId],
+    )),
+    ...(await t.query(
+      "select id, 'machine_staff' as tbl from machine_staff where institute_id = $1 and active and machine_id is null order by created_at",
+      [instituteId],
+    )),
+  ];
   if (!need.length) return 0;
-  const taken = new Set(
-    (
-      await t.query(
-        `select machine_id as n from students where institute_id = $1 and machine_id is not null
-         union select machine_id from users where institute_id = $1 and machine_id is not null
-         union select pin::int from device_users u join devices d on d.sn = u.sn
-           where d.institute_id = $1 and u.pin ~ '^[0-9]{1,9}$'`,
-        [instituteId],
-      )
-    ).map((r) => r.n),
-  );
+  const taken = await usedMachineIds(t, instituteId);
   let next = STAFF_ID_START;
   for (const u of need) {
     while (taken.has(next)) next += 1;
     taken.add(next);
-    await t.query('update users set machine_id = $2 where id = $1', [u.id, next]);
+    await t.query(`update ${u.tbl} set machine_id = $2 where id = $1`, [u.id, next]);
   }
   return need.length;
 }
 
 module.exports = {
+  usedMachineIds,
+  machineIdOwner,
+  removeFromMachines,
+  reconcileUsers,
+  queueDailyRefresh,
+  runMinuteJobs,
+  applyPunch,
   assignStaffIds,
   STAFF_ID_START,
   nowIST,

@@ -194,6 +194,8 @@ router.post(['/devicecmd', '/devicecmd.aspx'], async (req, res) => {
       // The machine has uploaded all its users (sent before this result).
       if (cmd && ret >= 0 && cmd.kind === 'query_users') {
         await db.query('update devices set users_reported_at = now() where sn = $1', [device.sn]);
+        // Forget IDs deleted on the machine; take "has a finger" from the list.
+        if (cmd.sent_at) await fp.reconcileUsers(device.sn, cmd.sent_at);
       }
     }
     if (switchStyle) {

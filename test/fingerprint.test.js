@@ -221,6 +221,17 @@ describe('fingerprint attendance', () => {
   it('marks unpunched students absent at the cutoff, once, with absence SMS', async () => {
     const renamed = await api().patch(`/api/v1/classes/${class8.id}`).set(h).send({ cutoffTime: '00:00' }).expect(200);
     assert.equal(renamed.body.class.name, 'Class 8');
+    // Only students with a finger on the machine are marked absent: Amit and Neha have none yet.
+    const ids = Object.fromEntries(
+      (await api().get('/api/v1/devices/students').set(h).expect(200)).body.students.map((x) => [x.name, x.machineId]),
+    );
+    const day0 = (await api().get(`/api/v1/classes/${class8.id}/attendance?date=${TODAY}`).set(h).expect(200)).body;
+    assert.equal(day0.records.find((r) => r.student === st.amit.id).noFinger, true);
+    await api()
+      .post(`/iclock/cdata.aspx?SN=${SN}&table=OPERLOG&OpStamp=9999`)
+      .set('Content-Type', 'text/plain')
+      .send(`OPLOG 6\t${ids.Amit}\t${TODAY} 10:02:00\t0\t0\t0\t0\nOPLOG 6\t${ids.Neha}\t${TODAY} 10:03:00\t0\t0\t0\t0\n`)
+      .expect(200);
     assert.equal(await fp.runCutoffs(), 3); // Priya, Amit, Neha
     assert.equal(await fp.runCutoffs(), 0);
 

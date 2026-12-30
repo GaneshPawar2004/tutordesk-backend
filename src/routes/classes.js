@@ -1,6 +1,7 @@
 const express = require('express');
 
 const db = require('../db');
+const fp = require('../utils/fingerprint');
 const validate = require('../middleware/validate');
 const { requireOwner } = require('../middleware/auth');
 const { findOwned } = require('../utils/scope');
@@ -79,7 +80,16 @@ router.patch('/:id', validate(updateSchema), async (req, res) => {
 // Deleting a class removes its students, attendance, tests and payments (cascade).
 router.delete('/:id', requireOwner, async (req, res) => {
   const c = await findOwned('classes', req.params.id, req.instituteId, 'Class');
-  await db.query('delete from classes where id = $1', [c.id]);
+  await db.tx(async (t) => {
+    const ids = await t.query('select machine_id from students where class_id = $1 and machine_id is not null', [c.id]);
+    await t.query('delete from classes where id = $1', [c.id]);
+    // Its students off the fingerprint machine too (unless they are also in another class).
+    await fp.removeFromMachines(
+      t,
+      req.instituteId,
+      ids.map((r) => r.machine_id),
+    );
+  });
   res.status(204).end();
 });
 

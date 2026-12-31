@@ -31,6 +31,8 @@ const config = {
   // Shown in the app when a tuition's trial or plan has ended.
   supportPhone: env.SUPPORT_PHONE || '',
   supportEmail: env.SUPPORT_EMAIL || 'ganeshpawardev@gmail.com',
+  // Firebase service-account JSON file for push notifications (none = no push).
+  firebaseServiceAccountFile: env.FIREBASE_SERVICE_ACCOUNT_FILE || '',
   otp: { length: 6, ttlMinutes: 10, maxAttempts: 5, resendSeconds: 30 },
 };
 

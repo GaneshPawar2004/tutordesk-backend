@@ -51,6 +51,7 @@ function createApp() {
   api.use('/', require('./routes/tests'));
   api.use('/', require('./routes/fees'));
   api.use('/', require('./routes/sms'));
+  api.use('/me', require('./routes/me'));
   api.use('/users', requireOwner, require('./routes/users'));
   api.use('/devices', requireOwner, require('./routes/devices'));
   api.use('/staff-attendance', requireOwner, require('./routes/staffAttendance'));

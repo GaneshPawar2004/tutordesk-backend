@@ -108,7 +108,7 @@ describe('teacher attendance', () => {
     const rep = (await api().get(`/api/v1/staff-attendance?month=${MONTH}`).set(h).expect(200)).body;
     const meena = rep.staff.find((x) => x.name === 'Meena Joshi');
     const first = meena.days.find((d) => d.date === day1);
-    assert.deepEqual(first, { date: day1, in: '16:55', out: '19:10', minutes: 135 });
+    assert.deepEqual(first, { date: day1, in: '16:55', out: '19:10', minutes: 135, leave: null, shifts: null, extra: [] });
     assert.equal(meena.today.in, '16:58');
     assert.equal(meena.today.out, null);
     assert.equal(meena.daysPresent, TODAY === day1 ? 1 : 2);

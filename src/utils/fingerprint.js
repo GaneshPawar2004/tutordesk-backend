@@ -469,6 +469,10 @@ async function runMinuteJobs(now = new Date()) {
   await runCutoffs(now).catch((e) => console.error('[fingerprint] cutoffs', e.message));
   await expireOldSms().catch((e) => console.error('[sms] expire', e.message));
   await queueDailyRefresh().catch((e) => console.error('[fingerprint] refresh', e.message));
+  // Lazy: staffDays needs this module's exports.
+  await require('./staffDays')
+    .runStaffAlerts(nowIST(now))
+    .catch((e) => console.error('[staff alerts]', e.message));
 }
 
 let timer = null;

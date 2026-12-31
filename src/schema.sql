@@ -412,3 +412,59 @@ create table if not exists machine_staff (
   created_at timestamptz not null default now()
 );
 create unique index if not exists machine_staff_machine_id_idx on machine_staff (institute_id, machine_id) where machine_id is not null;
+-- Teacher shifts: a teacher's timing (e.g. Morning 07:00–10:00 Mon–Sat). Punches
+-- are matched to the nearest shift; after in_until with no In, and after
+-- out_after with no Out, the teacher and the owner are notified.
+-- person_id is a users.id or a machine_staff.id.
+create table if not exists staff_shifts (
+  id uuid primary key default gen_random_uuid(),
+  institute_id uuid not null references institutes (id) on delete cascade,
+  person_id uuid not null,
+  name text not null,
+  start_time text not null check (start_time ~ '^\d{2}:\d{2}$'),
+  end_time text not null check (end_time ~ '^\d{2}:\d{2}$'),
+  in_until text not null check (in_until ~ '^\d{2}:\d{2}$'),
+  out_after text not null check (out_after ~ '^\d{2}:\d{2}$'),
+  days smallint[] not null default '{1,2,3,4,5,6}', -- 1 = Monday … 7 = Sunday
+  created_at timestamptz not null default now()
+);
+create index if not exists staff_shifts_person_idx on staff_shifts (institute_id, person_id);
+-- A teacher on leave (person_id) or a holiday for everyone (person_id null).
+create table if not exists staff_leaves (
+  id uuid primary key default gen_random_uuid(),
+  institute_id uuid not null references institutes (id) on delete cascade,
+  person_id uuid,
+  date text not null check (date ~ '^\d{4}-\d{2}-\d{2}$'),
+  created_at timestamptz not null default now()
+);
+create unique index if not exists staff_leaves_once on staff_leaves
+  (institute_id, date, coalesce(person_id, '00000000-0000-0000-0000-000000000000'::uuid));
+-- Shift alerts already sent (each once per shift and day).
+create table if not exists staff_alerts (
+  shift_id uuid not null references staff_shifts (id) on delete cascade,
+  date text not null,
+  kind text not null check (kind in ('no_in', 'no_out', 'late')),
+  created_at timestamptz not null default now(),
+  primary key (shift_id, date, kind)
+);
+alter table institutes add column if not exists notify_teacher boolean not null default true;
+alter table institutes add column if not exists notify_owner boolean not null default true;
+alter table institutes add column if not exists notify_late boolean not null default true;
+-- Phones that get push notifications (Firebase Cloud Messaging tokens).
+create table if not exists push_tokens (
+  token text primary key,
+  user_id uuid not null references users (id) on delete cascade,
+  updated_at timestamptz not null default now()
+);
+create index if not exists push_tokens_user_idx on push_tokens (user_id);
+-- Notifications a user got (also shown in the app's bell list).
+create table if not exists notifications (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references users (id) on delete cascade,
+  kind text not null,
+  title text not null,
+  body text not null,
+  read boolean not null default false,
+  created_at timestamptz not null default now()
+);
+create index if not exists notifications_user_idx on notifications (user_id, created_at desc);
